@@ -1,0 +1,283 @@
+#!/usr/bin/env node
+/**
+ * Stdio MCP Server for ai-phone-caller.
+ * Zero extra dependencies — speaks MCP JSON-RPC 2.0 over stdin/stdout so any
+ * MCP-compatible agent (Antigravity, Claude Code, Cursor, Codex, etc.) can
+ * place outbound AI phone calls and inspect call transcripts as native tools.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_DIR = path.resolve(__dirname, '..');
+const LOGS_DIR = path.join(PROJECT_DIR, 'logs');
+const CALL_SCRIPT = path.join(PROJECT_DIR, 'src', 'call.js');
+
+const SERVER_INFO = {
+  name: 'ai-phone-caller',
+  version: '0.1.0',
+};
+
+const TOOLS = [
+  {
+    name: 'place_phone_call',
+    description:
+      'Place a real outbound AI phone call using Twilio Media Streams + Gemini Live API (with automatic IVR DTMF navigation, hold patience, barge-in, and saved transcripts). SAFETY: Always show the user the exact `to` number, `goal`, and context facts and obtain explicit approval before calling with dry_run=false. Never include SSNs, full card/bank numbers, or passwords.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: {
+          type: 'string',
+          description: 'Destination phone number in E.164 format (e.g. "+15551234567").',
+        },
+        goal: {
+          type: 'string',
+          description: 'Clear objective for the AI caller.',
+        },
+        context: {
+          type: 'string',
+          description: 'Optional inline reference facts to share ONLY if explicitly asked.',
+        },
+        context_file: {
+          type: 'string',
+          description: 'Optional absolute path to a markdown/text brief file.',
+        },
+        caller_name: {
+          type: 'string',
+          description: 'Name the AI is calling on behalf of (defaults to env CALLER_NAME or "the caller").',
+        },
+        voice: {
+          type: 'string',
+          description: 'Gemini Live voice override (e.g. "Charon", "Kore", "Aoede"). Defaults to .env GEMINI_VOICE.',
+        },
+        max_minutes: {
+          type: 'number',
+          description: 'Safety hangup timeout in minutes (default: 30).',
+        },
+        dry_run: {
+          type: 'boolean',
+          description: 'If true, validate config and print the system prompt without dialing.',
+        },
+      },
+      required: ['to', 'goal'],
+    },
+  },
+  {
+    name: 'list_call_logs',
+    description: 'List recent outbound AI phone call logs with timestamps, target numbers, goals, and summaries.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'number',
+          description: 'Maximum number of recent calls to return (default: 10).',
+        },
+      },
+    },
+  },
+  {
+    name: 'read_call_log',
+    description: 'Read the full speaker-labeled Markdown transcript and metadata for a past call by call_id or filename.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        call_id: {
+          type: 'string',
+          description: 'Call ID (e.g. "8742e7cb57d2") or log filename.',
+        },
+      },
+      required: ['call_id'],
+    },
+  },
+];
+
+function sendMessage(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\n');
+}
+
+function sendResult(id, result) {
+  sendMessage({ jsonrpc: '2.0', id, result });
+}
+
+function sendError(id, code, message) {
+  sendMessage({ jsonrpc: '2.0', id, error: { code, message } });
+}
+
+function runCallCli(args) {
+  return new Promise((resolve) => {
+    const cliArgs = [CALL_SCRIPT, '--to', String(args.to), '--goal', String(args.goal)];
+    if (args.context) cliArgs.push('--context', String(args.context));
+    if (args.context_file) cliArgs.push('--context-file', String(args.context_file));
+    if (args.caller_name) cliArgs.push('--caller-name', String(args.caller_name));
+    if (args.voice) cliArgs.push('--voice', String(args.voice));
+    if (args.max_minutes) cliArgs.push('--max-minutes', String(args.max_minutes));
+    if (args.dry_run) cliArgs.push('--dry-run');
+
+    const localBin = process.env.HOME ? path.join(process.env.HOME, '.local', 'bin') : '';
+    const env = {
+      ...process.env,
+      PATH: [localBin, process.env.PATH || '/usr/local/bin:/usr/bin:/bin'].filter(Boolean).join(':'),
+    };
+
+    const proc = spawn(process.execPath, cliArgs, {
+      cwd: PROJECT_DIR,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    proc.stdout.on('data', (d) => (stdout += d.toString()));
+    proc.stderr.on('data', (d) => (stderr += d.toString()));
+
+    proc.on('close', (code) => {
+      resolve({ code, stdout, stderr });
+    });
+    proc.on('error', (err) => {
+      resolve({ code: 1, stdout, stderr: `${stderr}\n${err.message}` });
+    });
+  });
+}
+
+function listLogs(limit = 10) {
+  if (!fs.existsSync(LOGS_DIR)) return [];
+  const files = fs
+    .readdirSync(LOGS_DIR)
+    .filter((f) => f.endsWith('.json'))
+    .sort()
+    .reverse()
+    .slice(0, Math.max(1, Number(limit) || 10));
+
+  return files.map((file) => {
+    const fullPath = path.join(LOGS_DIR, file);
+    try {
+      const data = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+      return {
+        callId: data.callId,
+        startedAt: data.startedAt,
+        endedAt: data.endedAt,
+        to: data.to,
+        goal: data.goal,
+        endReason: data.endReason || data.twilioStatus,
+        summary: data.summary || null,
+        transcriptTurns: Array.isArray(data.transcript) ? data.transcript.length : 0,
+        mdPath: fullPath.replace(/\.json$/, '.md'),
+        jsonPath: fullPath,
+      };
+    } catch {
+      return { file, error: 'Failed to parse JSON' };
+    }
+  });
+}
+
+function readLog(callId) {
+  if (!fs.existsSync(LOGS_DIR)) {
+    throw new Error('No call logs directory found yet.');
+  }
+  const needle = String(callId).trim();
+  const files = fs.readdirSync(LOGS_DIR).filter((f) => f.endsWith('.md')).sort().reverse();
+  const match = files.find((f) => f === needle || f.includes(needle));
+  if (!match) {
+    throw new Error(`No call log found matching "${needle}".`);
+  }
+  const mdPath = path.join(LOGS_DIR, match);
+  return {
+    mdPath,
+    content: fs.readFileSync(mdPath, 'utf8'),
+  };
+}
+
+async function handleToolCall(name, args = {}) {
+  if (name === 'place_phone_call') {
+    if (!args.to || !args.goal) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'Both `to` and `goal` are required.' }],
+      };
+    }
+    const { code, stdout, stderr } = await runCallCli(args);
+    const mdMatch = stdout.match(/Saved transcript:\s*(.+\.md)/);
+    let outputText = stdout.trim();
+    if (mdMatch && fs.existsSync(mdMatch[1].trim())) {
+      const mdContent = fs.readFileSync(mdMatch[1].trim(), 'utf8');
+      outputText += `\n\n--- SAVED TRANSCRIPT (${mdMatch[1].trim()}) ---\n${mdContent}`;
+    }
+    if (stderr.trim()) {
+      outputText += `\n\n--- STDERR ---\n${stderr.trim()}`;
+    }
+    return {
+      isError: code !== 0,
+      content: [{ type: 'text', text: outputText || `Process exited with code ${code}` }],
+    };
+  }
+
+  if (name === 'list_call_logs') {
+    const logs = listLogs(args.limit);
+    return {
+      content: [{ type: 'text', text: JSON.stringify(logs, null, 2) }],
+    };
+  }
+
+  if (name === 'read_call_log') {
+    if (!args.call_id) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: '`call_id` is required.' }],
+      };
+    }
+    const { mdPath, content } = readLog(args.call_id);
+    return {
+      content: [{ type: 'text', text: `File: ${mdPath}\n\n${content}` }],
+    };
+  }
+
+  return {
+    isError: true,
+    content: [{ type: 'text', text: `Unknown tool: ${name}` }],
+  };
+}
+
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+
+rl.on('line', async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let req;
+  try {
+    req = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+
+  const { id, method, params } = req;
+
+  // Notifications have no id
+  if (id === undefined || id === null) {
+    return;
+  }
+
+  try {
+    if (method === 'initialize') {
+      sendResult(id, {
+        protocolVersion: params?.protocolVersion || '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: SERVER_INFO,
+      });
+    } else if (method === 'ping') {
+      sendResult(id, {});
+    } else if (method === 'tools/list') {
+      sendResult(id, { tools: TOOLS });
+    } else if (method === 'tools/call') {
+      const result = await handleToolCall(params?.name, params?.arguments);
+      sendResult(id, result);
+    } else {
+      sendError(id, -32601, `Method not found: ${method}`);
+    }
+  } catch (err) {
+    sendError(id, -32603, err.message || 'Internal error');
+  }
+});

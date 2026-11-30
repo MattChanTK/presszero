@@ -1,0 +1,17 @@
+{
+  "name": "ai-phone-caller",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Outbound AI phone caller powered by Twilio Media Streams + Gemini Live API",
+  "scripts": {
+    "call": "node src/call.js",
+    "server": "node src/server.js",
+    "mcp": "node src/mcp_server.js",
+    "test-audio": "node src/test_audio.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "twilio": "^5.5.0",
+    "ws": "^8.18.0"
+  }
+}

@@ -1,0 +1,195 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { attachGeminiBridge } from './gemini_bridge.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const LOGS_DIR = path.resolve(__dirname, '..', 'logs');
+
+/**
+ * Persist call record as both JSON and readable Markdown.
+ */
+export function saveCallLog(callRecord) {
+  fs.mkdirSync(LOGS_DIR, { recursive: true });
+  const stamp = (callRecord.startedAt || new Date().toISOString()).replace(/[:.]/g, '-');
+  const baseName = `${stamp}_${callRecord.callId}`;
+  const jsonPath = path.join(LOGS_DIR, `${baseName}.json`);
+  const mdPath = path.join(LOGS_DIR, `${baseName}.md`);
+
+  fs.writeFileSync(jsonPath, JSON.stringify(callRecord, null, 2));
+
+  const lines = [
+    `# Phone Call Log — ${callRecord.to}`,
+    '',
+    `- **Call ID:** \`${callRecord.callId}\``,
+    `- **Twilio Call SID:** \`${callRecord.callSid || 'N/A'}\``,
+    `- **Started:** ${callRecord.startedAt}`,
+    `- **Ended:** ${callRecord.endedAt || 'N/A'}`,
+    `- **End Reason:** ${callRecord.endReason || callRecord.twilioStatus || 'unknown'}`,
+    `- **Goal:** ${callRecord.goal}`,
+    '',
+  ];
+
+  if (callRecord.summary) {
+    lines.push('## Summary', callRecord.summary, '');
+  }
+
+  lines.push('## Transcript', '');
+  if (callRecord.transcript.length === 0) {
+    lines.push('*(No transcript captured)*');
+  } else {
+    for (const turn of callRecord.transcript) {
+      const who = turn.speaker === 'ai' ? '**AI**' : '**Them**';
+      lines.push(`- ${who}: ${turn.text}`);
+    }
+  }
+
+  if (callRecord.events.length > 0) {
+    lines.push('', '## Events', '');
+    for (const ev of callRecord.events) {
+      lines.push(`- \`${ev.time}\` — \`${ev.type}\` ${JSON.stringify(ev)}`);
+    }
+  }
+
+  fs.writeFileSync(mdPath, lines.join('\n') + '\n');
+  return { jsonPath, mdPath };
+}
+
+function xmlEscape(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Start the HTTP + WebSocket bridge server.
+ */
+export function startBridgeServer({
+  port = 8787,
+  publicUrl,
+  geminiApiKey,
+  model = 'gemini-2.5-flash-native-audio-latest',
+  voice = 'Kore',
+  twilioClient,
+  callsMap = new Map(),
+  onCallDone,
+}) {
+  const getWsBaseUrl = () => {
+    const clean = (publicUrl || '').replace(/\/$/, '');
+    return clean.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
+  };
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+
+    if (url.pathname === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, activeCalls: callsMap.size }));
+      return;
+    }
+
+    // Twilio fetches TwiML here when the outbound call answers
+    const twimlMatch = url.pathname.match(/^\/twiml\/([^/]+)$/);
+    if (twimlMatch) {
+      const callId = twimlMatch[1];
+      const streamUrl = `${getWsBaseUrl()}/media-stream/${encodeURIComponent(callId)}`;
+      const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Connect>
+    <Stream url="${xmlEscape(streamUrl)}" />
+  </Connect>
+</Response>`;
+      res.writeHead(200, { 'Content-Type': 'text/xml' });
+      res.end(twiml);
+      return;
+    }
+
+    // Twilio status callback webhook
+    const statusMatch = url.pathname.match(/^\/status\/([^/]+)$/);
+    if (statusMatch && req.method === 'POST') {
+      const callId = statusMatch[1];
+      let body = '';
+      req.on('data', (chunk) => (body += chunk));
+      req.on('end', () => {
+        const params = new URLSearchParams(body);
+        const callStatus = params.get('CallStatus');
+        const record = callsMap.get(callId);
+        if (record) {
+          record.twilioStatus = callStatus;
+          console.log(`[CALL ${callId}] Twilio status: ${callStatus}`);
+          if (['completed', 'busy', 'no-answer', 'failed', 'canceled'].includes(callStatus)) {
+            if (!record.endedAt) record.endedAt = new Date().toISOString();
+            const paths = saveCallLog(record);
+            if (onCallDone) onCallDone(record, paths);
+          }
+        }
+        res.writeHead(200);
+        res.end('ok');
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    const match = url.pathname.match(/^\/media-stream\/([^/]+)$/);
+    if (!match) {
+      socket.destroy();
+      return;
+    }
+    const callId = decodeURIComponent(match[1]);
+    const callRecord = callsMap.get(callId);
+    if (!callRecord) {
+      console.error(`[WS] Unknown callId: ${callId}`);
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      attachGeminiBridge({
+        twilioWs: ws,
+        callRecord,
+        apiKey: geminiApiKey,
+        model: callRecord.model || model,
+        voice: callRecord.voice || voice,
+        onHangupRequested: async (callSid) => {
+          if (twilioClient && callSid) {
+            try {
+              await twilioClient.calls(callSid).update({ status: 'completed' });
+            } catch (err) {
+              console.error(`[CALL ${callId}] Hangup error:`, err.message);
+            }
+          }
+        },
+        onFinished: (record) => {
+          const paths = saveCallLog(record);
+          if (onCallDone) onCallDone(record, paths);
+        },
+      });
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(port, '127.0.0.1', () => {
+      resolve({
+        server,
+        wss,
+        port,
+        close: () =>
+          new Promise((r) => {
+            wss.close(() => server.close(() => r()));
+          }),
+      });
+    });
+  });
+}
