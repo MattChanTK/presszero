@@ -10,7 +10,8 @@
     "call": "node src/call.js",
     "server": "node src/server.js",
     "mcp": "node src/mcp_server.js",
-    "test-audio": "node src/test_audio.js"
+    "test-audio": "node src/test_audio.js",
+    "test-mcp": "node src/test_mcp_server.js"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_DIR = path.resolve(__dirname, '..');
-const LOGS_DIR = path.join(PROJECT_DIR, 'logs');
+const LOGS_DIR = process.env.PRESSZERO_LOGS_DIR || path.join(PROJECT_DIR, 'logs');
 const CALL_SCRIPT = path.join(PROJECT_DIR, 'src', 'call.js');
 
 const SERVER_INFO = {
