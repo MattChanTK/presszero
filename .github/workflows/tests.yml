@@ -1,7 +1,7 @@
 # Fast checks on every PR and push to main: kit/tools/check.sh (kit tests + KIT_CHECKS in kit.env).
 # Make `tests` a required check on main.
 # Runs on GitHub-hosted ubuntu-latest by default. Private repo with the Actions variable KIT_MAC_RUNNER
-# (set by kit/tools/mac_runner.sh register): runs on your self-hosted runner; jobs wait while it sleeps.
+# (set by kit/ops/setup_mac_runner.sh register): runs on your self-hosted runner; jobs wait while it sleeps.
 # A PR with the `ci-on-github` label runs on GitHub-hosted. Public repos always run on GitHub-hosted.
 # check.sh runs in a light lane (kit/tools/lane.sh) so the job queues with other runs on a shared machine and
 # shows on the QA dashboard.

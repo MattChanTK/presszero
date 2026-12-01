@@ -2,6 +2,10 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-01 dev-kit v1.1.0
+- Upgraded `kit/` `v1.0.0` -> `v1.1.0` with `--no-ops` (no QA dashboard or self-hosted runner management in this repo; covers `v1.0.1` `kit_selftest.sh` skip when `kit/` is unchanged).
+- Updated renamed references outside `kit/`: `lint_ops.py` -> `lint_repo.py` (`kit.env`, `kit.env.example`), `mac_runner.sh` -> `kit/ops/setup_mac_runner.sh` (`.github/workflows/tests.yml`), and marked QA dashboard as ops add-on in `AGENTS.md`.
+
 ## 2026-12-01 Docs backfill for dev-kit
 - Added per-file module docs in `docs/code/` (`audio.md`, `call.md`, `server.md`, `gemini-bridge.md`, `mcp-server.md`) and linked them from `docs/CODE_OVERVIEW.md`.
 - Backfilled `docs/CHANGELOG.md` for 2026-11-30 and recorded in-flight feature branches (`APP-001`, `APP-002`) in `docs/BACKLOG.md`.

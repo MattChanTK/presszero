@@ -1,7 +1,7 @@
 #!/bin/bash
-# mac_runner.sh with a fake gh and fake runner files: no network, no launchd, no real runner.
+# setup_mac_runner.sh with a fake gh and fake runner files: no network, no launchd, no real runner.
 set -euo pipefail
-tool="$(cd "$(dirname "$0")" && pwd)/mac_runner.sh"
+tool="$(cd "$(dirname "$0")" && pwd)/setup_mac_runner.sh"
 fails=0
 checks=0
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kit-mac-runner-test.XXXXXX")
@@ -103,5 +103,5 @@ check "token never printed" '! grep -rq "$TOKEN" "$out"'
 all=$( { run register o/pub; run enable o/priv; run remove o/priv; run audit; } 2>&1 || true)
 check "token never printed (all commands)" '! grep -q "$TOKEN" <<< "$all"'
 
-if [ "$fails" -gt 0 ]; then echo "FAIL $fails of $checks mac_runner.sh checks"; exit 1; fi
-echo "PASS $checks mac_runner.sh checks"
+if [ "$fails" -gt 0 ]; then echo "FAIL $fails of $checks setup_mac_runner.sh checks"; exit 1; fi
+echo "PASS $checks setup_mac_runner.sh checks"

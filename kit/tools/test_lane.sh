@@ -194,15 +194,10 @@ fi
 # tools/*.sh must take a lane or be added here.
 lane_allowed() {
     case "$1" in
-        agent_rules.sh|check.sh|commit.sh|kit.sh|dashboard_url.sh|test_swift_gate.sh|test_qa.sh|test_check_layouts.sh) return 0 ;;
-        fetch_test_photos.sh|lane.sh|lib.sh|mac_pass_check.sh) return 0 ;;
-        mac_runner.sh|mail_report.sh|openrouter_usage.sh|protect_main.sh|push.sh) return 0 ;;
-        run_js.sh|swift_gate.sh|test_cache.sh) return 0 ;;
-        test_check_layouts_order.sh|test_lane.sh|test_mac_pass.sh|test_ops009.sh|test_qa.sh) return 0 ;;
-        test_worktree.sh|test_mac_runner.sh|test_protect_main.sh|test_protected_checkout.sh|test_testflight_guard.sh|test_wrappers.sh) return 0 ;;
-        run_kit_test.sh|test_run_kit_test.sh) return 0 ;;
-        worktree.sh) return 0 ;;
-        try_idea_picture.sh|try_preview.sh) return 0 ;;
+        agent_rules.sh|check.sh|commit.sh|kit.sh|dashboard_url.sh|test_qa.sh|lane.sh) return 0 ;;
+        lib.sh|mac_runner.sh|protect_main.sh|push.sh|test_lane.sh|test_worktree.sh) return 0 ;;
+        test_runner_guard.sh|runner_guard.sh|test_protect_main.sh|test_protected_checkout.sh|run_kit_test.sh|test_run_kit_test.sh|kit_selftest.sh) return 0 ;;
+        test_kit_selftest.sh|worktree.sh) return 0 ;;
         *) return 1 ;;
     esac
 }

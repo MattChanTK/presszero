@@ -1,0 +1,93 @@
+#!/bin/bash
+# Self-hosted Mac runner for a PRIVATE repo (personal accounts have no shared runners, so one per repo).
+#   kit/ops/setup_mac_runner.sh register owner/repo [label]   # install runner (launchd service) + set repo variable KIT_MAC_RUNNER
+#   kit/ops/setup_mac_runner.sh enable owner/repo [label]     # repo already has a runner here: only set KIT_MAC_RUNNER
+#   kit/ops/setup_mac_runner.sh remove owner/repo             # stop, unregister, clear KIT_MAC_RUNNER (any visibility)
+#   kit/ops/setup_mac_runner.sh audit                         # every runner on this machine; exit 1 if any repo is not private
+#   kit/ops/setup_mac_runner.sh check-here                    # same as kit/tools/runner_guard.sh: exit 1 if this checkout's repo has a runner and is not private
+# Label defaults to mac. Kit workflow templates use the runner only when the repo is private and KIT_MAC_RUNNER is set.
+# Never on a public repo: a fork PR can change the workflow and run code on this machine. Before making a repo
+# public, run `remove`. Never prints tokens.
+set -euo pipefail
+source "$(cd "$(dirname "$0")/.." && pwd)/tools/runner_guard.sh"   # gh, runners_dir, visibility, runner_repo, check_here
+usage() { sed -n '3,7p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+require_private() { # repo
+    local vis
+    vis=$(visibility "$1")
+    [ "$vis" = private ] && return 0
+    echo "setup_mac_runner.sh: $1 is $vis, not private. Refusing: on a public repo any fork PR could run code on this machine." >&2
+    return 1
+}
+
+set_variable() {    # repo label
+    "$gh" variable set KIT_MAC_RUNNER --repo "$1" --body "$2" >/dev/null
+    echo "Set KIT_MAC_RUNNER=$2 on $1: kit workflows now run on this runner."
+}
+
+register() {        # repo label
+    local repo=$1 label=$2 dir tarball token
+    require_private "$repo"
+    dir=$(runner_dir "$repo")
+    [ ! -e "$dir/.runner" ] || { echo "setup_mac_runner.sh: $dir is already configured; use enable" >&2; return 1; }
+    mkdir -p "$dir"
+    tarball=$(ls -t "$HOME"/actions-runner*/actions-runner-osx-arm64-*.tar.gz "$runners_dir"/*/actions-runner-osx-arm64-*.tar.gz 2>/dev/null | head -1 || true)
+    if [ -z "$tarball" ]; then
+        "$gh" release download --repo actions/runner --pattern 'actions-runner-osx-arm64-*.tar.gz' --dir "$dir"
+        tarball=$(ls "$dir"/actions-runner-osx-arm64-*.tar.gz | head -1)
+    fi
+    tar -xzf "$tarball" -C "$dir"
+    token=$("$gh" api -X POST "repos/$repo/actions/runners/registration-token" --jq .token)
+    (cd "$dir" && ./config.sh --unattended --url "https://github.com/$repo" --token "$token" \
+        --name "$label-$(hostname -s)" --labels "$label" --replace >/dev/null)
+    (cd "$dir" && ./svc.sh install >/dev/null && ./svc.sh start >/dev/null)
+    # svc.sh start can load the agent without running it; kickstart makes it listen now.
+    if [ -f "$dir/.service" ] && command -v launchctl >/dev/null; then
+        launchctl kickstart "gui/$(id -u)/$(basename "$(cat "$dir/.service")" .plist)"
+    fi
+    echo "Runner for $repo (label $label) installed in $dir and started."
+    set_variable "$repo" "$label"
+}
+
+enable() {          # repo label
+    local repo=$1 label=$2
+    require_private "$repo"
+    [ "$(runner_repo "$(runner_dir "$repo")")" = "$repo" ] || {
+        echo "setup_mac_runner.sh: no runner for $repo in $(runner_dir "$repo"); use register" >&2; return 1; }
+    set_variable "$repo" "$label"
+}
+
+remove() {          # repo
+    local repo=$1 dir token
+    dir=$(runner_dir "$repo")
+    [ "$(runner_repo "$dir")" = "$repo" ] || { echo "setup_mac_runner.sh: no runner for $repo in $dir" >&2; return 1; }
+    (cd "$dir" && { ./svc.sh stop >/dev/null 2>&1 || true; ./svc.sh uninstall >/dev/null 2>&1 || true; })
+    token=$("$gh" api -X POST "repos/$repo/actions/runners/remove-token" --jq .token)
+    (cd "$dir" && ./config.sh remove --token "$token" >/dev/null)
+    "$gh" variable delete KIT_MAC_RUNNER --repo "$repo" >/dev/null 2>&1 || true
+    echo "Runner for $repo stopped and unregistered; KIT_MAC_RUNNER cleared. Delete $dir when done."
+}
+
+audit() {
+    local dir repo vis bad=0 found=0
+    for dir in "$runners_dir"/*/; do
+        [ -d "$dir" ] || continue
+        dir=${dir%/}
+        repo=$(runner_repo "$dir")
+        [ -n "$repo" ] || continue
+        found=1
+        vis=$(visibility "$repo")
+        if [ "$vis" = private ]; then echo "ok      $repo ($dir)"; else unsafe_line "$repo" "$vis" "$dir"; bad=1; fi
+    done
+    [ "$found" = 1 ] || echo "No runners in $runners_dir."
+    return "$bad"
+}
+
+case "${1:-}" in
+    register) [ $# -ge 2 ] && [ $# -le 3 ] || usage; register "$2" "${3:-mac}" ;;
+    enable) [ $# -ge 2 ] && [ $# -le 3 ] || usage; enable "$2" "${3:-mac}" ;;
+    remove) [ $# -eq 2 ] || usage; remove "$2" ;;
+    audit) [ $# -eq 1 ] || usage; audit ;;
+    check-here) [ $# -eq 1 ] || usage; check_here ;;
+    *) usage ;;
+esac

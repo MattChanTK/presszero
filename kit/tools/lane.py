@@ -22,7 +22,7 @@ Output: a run's stdout and stderr still go to the caller, and are also copied to
 dashboard can show it. The command sees pipes, not a terminal (no colour). If the log can't be
 made, the run goes on without one.
 
-Best-effort status for tools/qa_dashboard.py: <lock dir>/meta/<pid>.json while
+Best-effort status for kit/ops/qa_dashboard.py: <lock dir>/meta/<pid>.json while
 waiting or holding, removed at exit. Errors never touch the lock; a kill -9
 leaves a stale file that the dashboard drops (dead pid).
 """

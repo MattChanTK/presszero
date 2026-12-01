@@ -41,6 +41,24 @@ project mobile 1
 kit mobile update v9.0.1 > /dev/null
 check "with ios: update refreshes kit/ios" '[ "$(cat "$tmp/mobile/kit/ios/addon.txt")" = two ]'
 
+# ops add-on (v1.1.0): kept where it was, or where the old kit had the dashboard in kit/tools/; not added otherwise.
+mkdir -p "$dk/kit/ops"; echo ops > "$dk/kit/ops/ops.txt"; echo v9.0.2 > "$dk/kit/VERSION"
+g -C "$dk" add -A; g -C "$dk" commit -qm three; g -C "$dk" tag v9.0.2
+project plainops 0; rm -rf "$tmp/plainops/kit/ops" "$tmp/plainops/kit/tools/test_qa_dashboard.py"; g -C "$tmp/plainops" commit -qam "no ops" || true
+kit plainops update v9.0.2 > /dev/null
+check "ops: not added to a plain project" '[ ! -e "$tmp/plainops/kit/ops" ]'
+project oldops 0; rm -rf "$tmp/oldops/kit/ops"; touch "$tmp/oldops/kit/tools/test_qa_dashboard.py"; g -C "$tmp/oldops" add -A; g -C "$tmp/oldops" commit -qm old
+kit oldops update v9.0.2 --force > /dev/null   # the fake old file is a local edit here
+check "ops: kept for a kit that had the dashboard in kit/tools" '[ -f "$tmp/oldops/kit/ops/ops.txt" ]'
+project iosops 1; rm -rf "$tmp/iosops/kit/ops"; g -C "$tmp/iosops" add -A; g -C "$tmp/iosops" commit -qm ios || true
+kit iosops update v9.0.2 > /dev/null
+check "ops: an iOS project that dropped kit/ops stays without it" '[ ! -e "$tmp/iosops/kit/ops" ]'
+project noops 1; rm -rf "$tmp/noops/kit/ops"; g -C "$tmp/noops" add -A; g -C "$tmp/noops" commit -qm ios || true
+kit noops update v9.0.2 --no-ops > /dev/null
+check "ops: --no-ops leaves it out on update" '[ ! -e "$tmp/noops/kit/ops" ] && [ -d "$tmp/noops/kit/ios" ] && [ "$(cat "$tmp/noops/kit/VERSION")" = v9.0.2 ]'
+kit oldops update --no-ops > /dev/null
+check "ops: --no-ops on the same tag removes kit/ops" '[ ! -e "$tmp/oldops/kit/ops" ] && [ -d "$tmp/oldops/kit/tools" ]'
+
 # contribute from a project without ios keeps dev-kit's kit/ios.
 project edit 0
 touch "$tmp/edit/CLAUDE.local.md"
@@ -69,6 +87,10 @@ if [ -f "$root/../install.sh" ]; then
     "$src/install.sh" "$tmp/i3" > /dev/null
     check "install: existing CLAUDE.md moved to AGENTS.md, template not copied" 'grep -q "my rules" "$tmp/i3/AGENTS.md" && ! grep -q "template rules" "$tmp/i3/AGENTS.md"'
     check "install: existing repo gets the link" '[ "$(readlink "$tmp/i3/CLAUDE.md")" = AGENTS.md ]'
+    check "install: no kit/ops without --ops" '[ ! -e "$tmp/i1/kit/ops" ]'
+    mkdir -p "$src/kit/ops"; echo ops > "$src/kit/ops/ops.txt"; mkdir -p "$tmp/i4"; g -C "$tmp/i4" init -q
+    "$src/install.sh" "$tmp/i4" --ops > /dev/null
+    check "install --ops: has kit/ops, no kit/ios" '[ -f "$tmp/i4/kit/ops/ops.txt" ] && [ ! -e "$tmp/i4/kit/ios" ]'
 fi
 
 # agent_rules.sh on its own.
