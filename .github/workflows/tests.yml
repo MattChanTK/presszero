@@ -25,5 +25,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: kit/tools/lane.sh light -- npm ci
       - run: kit/tools/lane.sh light -- python3 kit/tools/scan_secrets.py --all
       - run: touch CLAUDE.local.md && kit/tools/lane.sh light -- kit/tools/check.sh

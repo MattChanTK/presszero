@@ -37,17 +37,19 @@ export function buildSystemPrompt({ goal, context, callerName = 'the caller' }) 
  * Classify non-speech transcription fragments so only actual music logs as
  * "(Hold music)" while pure silence/noise/punctuation is ignored.
  */
-function classifyNonSpeech(text) {
+export function classifyNonSpeech(text) {
   const cleaned = String(text || '').trim();
   if (!cleaned) return 'silence';
-  const withoutNoiseOrSilence = cleaned
-    .replace(/[<\[(]\s*(?:noise|silence|inaudible|beep|tone|ringing)\s*[>\])]/gi, '')
-    .replace(/[\s.,!?…\-–—_~*]+/g, '');
-  if (withoutNoiseOrSilence.length === 0) return 'silence';
-  const withoutMusic = withoutNoiseOrSilence
-    .replace(/[<\[(]\s*(?:music|hold music|background music|singing|instrumental)\s*[>\])]/gi, '')
-    .replace(/[♪♫♬♩]+/g, '');
-  if (withoutMusic.length === 0) return 'music';
+  const withoutNoiseOrSilence = cleaned.replace(
+    /[<\[(]\s*(?:noise|silence|inaudible|beep|tone|ringing)\s*[>\])]/gi,
+    ''
+  );
+  if (withoutNoiseOrSilence.replace(/[\s.,!?…\-–—_~*]+/g, '').length === 0) return 'silence';
+  const withoutMusic = withoutNoiseOrSilence.replace(
+    /[<\[(]\s*(?:music|hold music|background music|singing|instrumental)\s*[>\])]/gi,
+    ''
+  );
+  if (withoutMusic.replace(/[♪♫♬♩\s.,!?…\-–—_~*]+/g, '').length === 0) return 'music';
   return null;
 }
 
@@ -63,6 +65,7 @@ export function attachGeminiBridge({
   onHangupRequested,
   onUpdate,
   onFinished,
+  createWebSocket = (url) => new WebSocket(url),
 }) {
   let streamSid = null;
   let callSid = callRecord.callSid || null;
@@ -172,7 +175,7 @@ export function attachGeminiBridge({
   function connectGemini(isResume = false) {
     if (closed) return;
     geminiReady = false;
-    const ws = new WebSocket(wsUrl);
+    const ws = createWebSocket(wsUrl);
     geminiWs = ws;
 
     ws.on('open', () => {
