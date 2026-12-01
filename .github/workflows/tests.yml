@@ -1,0 +1,29 @@
+# Fast checks on every PR and push to main: kit/tools/check.sh (kit tests + KIT_CHECKS in kit.env).
+# Make `tests` a required check on main.
+# Runs on GitHub-hosted ubuntu-latest by default. Private repo with the Actions variable KIT_MAC_RUNNER
+# (set by kit/tools/mac_runner.sh register): runs on your self-hosted runner; jobs wait while it sleeps.
+# A PR with the `ci-on-github` label runs on GitHub-hosted. Public repos always run on GitHub-hosted.
+# check.sh runs in a light lane (kit/tools/lane.sh) so the job queues with other runs on a shared machine and
+# shows on the QA dashboard.
+# No `git config --global`: on a self-hosted machine that would change the owner's git identity.
+name: tests
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]   # labeled: adding ci-on-github re-runs
+  push:
+    branches: [main]
+jobs:
+  tests:
+    runs-on: ${{ github.event.repository.private && vars.KIT_MAC_RUNNER != '' && !contains(github.event.pull_request.labels.*.name, 'ci-on-github') && fromJSON(format('["self-hosted","macOS","{0}"]', vars.KIT_MAC_RUNNER)) || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    env:
+      GIT_AUTHOR_NAME: ci
+      GIT_AUTHOR_EMAIL: ci@example.com
+      GIT_COMMITTER_NAME: ci
+      GIT_COMMITTER_EMAIL: ci@example.com
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: kit/tools/lane.sh light -- python3 kit/tools/scan_secrets.py --all
+      - run: touch CLAUDE.local.md && kit/tools/lane.sh light -- kit/tools/check.sh
