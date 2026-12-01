@@ -182,12 +182,51 @@ export function startBridgeServer({
       const callId = decodeURIComponent(whisperMatch[1]);
       const record = callsMap.get(callId);
       const summary = record?.transferWhisper || 'Live call handoff from PressZero.';
-      const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+      const requireAccept = record?.handoffRequireAccept !== false;
+      let twiml;
+      if (requireAccept) {
+        const confirmUrl = `${getHttpBaseUrl()}/whisper-confirm/${encodeURIComponent(callId)}`;
+        twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Gather numDigits="1" timeout="10" action="${xmlEscape(confirmUrl)}" method="POST">
+    <Say>PressZero handoff. ${xmlEscape(summary)} Press 1 to accept this call.</Say>
+  </Gather>
+  <Say>No confirmation received. Goodbye.</Say>
+  <Hangup/>
+</Response>`;
+      } else {
+        twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Say>PressZero handoff. ${xmlEscape(summary)}</Say>
 </Response>`;
+      }
       res.writeHead(200, { 'Content-Type': 'text/xml' });
       res.end(twiml);
+      return;
+    }
+
+    // Handle user keypad confirmation ("Press 1 to accept") — prevents voicemail from bridging
+    const whisperConfirmMatch = url.pathname.match(/^\/whisper-confirm\/([^/]+)$/);
+    if (whisperConfirmMatch && req.method === 'POST') {
+      const callId = decodeURIComponent(whisperConfirmMatch[1]);
+      let body = '';
+      req.on('data', (chunk) => (body += chunk));
+      req.on('end', () => {
+        const params = new URLSearchParams(body);
+        const digits = params.get('Digits') || '';
+        const record = callsMap.get(callId);
+        if (record) {
+          record.events.push({ time: new Date().toISOString(), type: 'handoff_confirm', digits });
+          saveCallLog(record);
+        }
+        res.writeHead(200, { 'Content-Type': 'text/xml' });
+        if (digits === '1') {
+          // Empty <Response/> immediately bridges the user and the rep
+          res.end('<?xml version="1.0" encoding="UTF-8"?><Response/>');
+        } else {
+          res.end('<?xml version="1.0" encoding="UTF-8"?><Response><Say>Call declined. Goodbye.</Say><Hangup/></Response>');
+        }
+      });
       return;
     }
 

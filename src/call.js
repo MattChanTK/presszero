@@ -38,6 +38,7 @@ Options:
   --model <name>        Gemini Live model (default: env GEMINI_LIVE_MODEL)
   --max-minutes <num>   Safety hangup timeout in minutes (default: 30)
   --handoff-to <E.164>  Your phone number for live call transfer + whisper (default: env HANDOFF_TO_NUMBER)
+  --handoff-auto        Bridge immediately after whisper without requiring "Press 1 to accept"
   --public-url <url>    Override PUBLIC_URL (skips auto cloudflared tunnel)
   --dry-run             Validate config and print system prompt without calling
 `);
@@ -176,6 +177,9 @@ async function main() {
   const maxMinutes = Number(args['max-minutes'] || 30);
   const callerName = args['caller-name'] || process.env.CALLER_NAME || 'the caller';
   const handoffTo = args['handoff-to'] || process.env.HANDOFF_TO_NUMBER || '';
+  const handoffRequireAccept = args['handoff-auto']
+    ? false
+    : String(process.env.HANDOFF_REQUIRE_ACCEPT || 'true').toLowerCase() !== 'false';
 
   if (args['dry-run']) {
     const { buildSystemPrompt } = await import('./gemini_bridge.js');
@@ -218,6 +222,7 @@ async function main() {
     to: args.to,
     from: twilioFrom,
     handoffTo,
+    handoffRequireAccept,
     callerName,
     goal: args.goal,
     context,
