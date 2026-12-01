@@ -1,8 +1,11 @@
 {
-  "name": "ai-phone-caller",
+  "name": "presszero",
   "version": "0.1.0",
   "type": "module",
-  "description": "Outbound AI phone caller powered by Twilio Media Streams + Gemini Live API",
+  "description": "Skip the phone tree. Outbound AI voice agent & MCP server powered by Gemini Live API + Twilio Media Streams.",
+  "bin": {
+    "presszero": "src/call.js"
+  },
   "scripts": {
     "call": "node src/call.js",
     "server": "node src/server.js",

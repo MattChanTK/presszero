@@ -18,7 +18,7 @@ const LOGS_DIR = path.join(PROJECT_DIR, 'logs');
 const CALL_SCRIPT = path.join(PROJECT_DIR, 'src', 'call.js');
 
 const SERVER_INFO = {
-  name: 'ai-phone-caller',
+  name: 'presszero',
   version: '0.1.0',
 };
 

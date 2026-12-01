@@ -1,6 +1,6 @@
-# AI Phone Caller
+# PressZero
 
-An outbound AI phone calling CLI and **MCP server** powered by **Twilio Media Streams** and the **Gemini Live API** (native audio-to-audio).
+> **Stop mashing `0`.** Named after the universal instinct of hitting zero to escape automated phone menus — PressZero is an open-source outbound AI phone caller and **MCP server** powered by the **Gemini Live API** and **Twilio Media Streams**.
 
 Give it a phone number, a goal, and an optional brief — it dials out, navigates automated IVR phone trees with in-band DTMF tones, waits silently on hold, talks naturally to human reps with real-time interruption (barge-in), and saves full speaker-labeled transcripts + structured summaries to `logs/`.
 
@@ -44,8 +44,8 @@ CLI / MCP Client
 ## Quick Setup
 
 ```bash
-git clone https://github.com/MattChanTK/ai-phone-caller.git
-cd ai-phone-caller
+git clone https://github.com/MattChanTK/presszero.git
+cd presszero
 npm install
 cp .env.example .env
 ```
@@ -122,7 +122,7 @@ node src/call.js \
 
 ### Claude Code
 ```bash
-claude mcp add --scope user ai-phone-caller -- node /absolute/path/to/ai-phone-caller/src/mcp_server.js
+claude mcp add --scope user presszero -- node /absolute/path/to/presszero/src/mcp_server.js
 ```
 
 ### Cursor / Windsurf / Claude Desktop / Antigravity
@@ -130,9 +130,9 @@ Add to your MCP config (`~/.cursor/mcp.json`, `claude_desktop_config.json`, or p
 ```json
 {
   "mcpServers": {
-    "ai-phone-caller": {
+    "presszero": {
       "command": "node",
-      "args": ["/absolute/path/to/ai-phone-caller/src/mcp_server.js"]
+      "args": ["/absolute/path/to/presszero/src/mcp_server.js"]
     }
   }
 }
