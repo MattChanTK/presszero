@@ -280,6 +280,9 @@ async function main() {
   }
   console.log(`Tunnel healthy! Dialing ${args.to} from ${twilioFrom} (callId=${callId})...`);
 
+  // Pre-connect Gemini Live while Twilio dials/rings so it's ready before answer
+  bridge.preconnect(callId);
+
   const cleanPublic = publicUrl.replace(/\/$/, '');
   const call = await twilioClient.calls.create({
     to: args.to,

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { attachGeminiBridge } from './gemini_bridge.js';
+import { attachGeminiBridge, createGeminiSession } from './gemini_bridge.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOGS_DIR = path.resolve(__dirname, '..', 'logs');
@@ -162,6 +162,11 @@ export function startBridgeServer({
           console.log(`[CALL ${callId}] Twilio status: ${callStatus}`);
           if (['completed', 'busy', 'no-answer', 'failed', 'canceled'].includes(callStatus)) {
             if (!record.endedAt) record.endedAt = new Date().toISOString();
+            const preSession = preconnectedSessions.get(callId);
+            if (preSession && !record.streamSid) {
+              preconnectedSessions.delete(callId);
+              preSession.close();
+            }
             const paths = saveCallLog(record);
             if (onCallDone) onCallDone(record, paths);
           } else {
@@ -180,6 +185,39 @@ export function startBridgeServer({
 
   const wss = new WebSocketServer({ noServer: true });
 
+  const preconnectedSessions = new Map();
+
+  const makeSessionOpts = (callId, callRecord) => ({
+    callRecord,
+    apiKey: geminiApiKey,
+    model: callRecord.model || model,
+    voice: callRecord.voice || voice,
+    onHangupRequested: async (callSid) => {
+      if (twilioClient && callSid) {
+        try {
+          await twilioClient.calls(callSid).update({ status: 'completed' });
+        } catch (err) {
+          console.error(`[CALL ${callId}] Hangup error:`, err.message);
+        }
+      }
+    },
+    onUpdate: (record) => {
+      saveCallLog(record);
+    },
+    onFinished: (record) => {
+      const paths = saveCallLog(record);
+      if (onCallDone) onCallDone(record, paths);
+    },
+  });
+
+  const preconnect = (callId) => {
+    const callRecord = callsMap.get(callId);
+    if (!callRecord || preconnectedSessions.has(callId)) return null;
+    const session = createGeminiSession(makeSessionOpts(callId, callRecord));
+    preconnectedSessions.set(callId, session);
+    return session;
+  };
+
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url, `http://${req.headers.host}`);
     const match = url.pathname.match(/^\/media-stream\/([^/]+)$/);
@@ -196,29 +234,16 @@ export function startBridgeServer({
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
-      attachGeminiBridge({
-        twilioWs: ws,
-        callRecord,
-        apiKey: geminiApiKey,
-        model: callRecord.model || model,
-        voice: callRecord.voice || voice,
-        onHangupRequested: async (callSid) => {
-          if (twilioClient && callSid) {
-            try {
-              await twilioClient.calls(callSid).update({ status: 'completed' });
-            } catch (err) {
-              console.error(`[CALL ${callId}] Hangup error:`, err.message);
-            }
-          }
-        },
-        onUpdate: (record) => {
-          saveCallLog(record);
-        },
-        onFinished: (record) => {
-          const paths = saveCallLog(record);
-          if (onCallDone) onCallDone(record, paths);
-        },
-      });
+      const preSession = preconnectedSessions.get(callId);
+      if (preSession) {
+        preconnectedSessions.delete(callId);
+        preSession.attachTwilio(ws);
+      } else {
+        attachGeminiBridge({
+          twilioWs: ws,
+          ...makeSessionOpts(callId, callRecord),
+        });
+      }
     });
   });
 
@@ -228,6 +253,7 @@ export function startBridgeServer({
         server,
         wss,
         port,
+        preconnect,
         close: () =>
           new Promise((r) => {
             wss.close(() => server.close(() => r()));

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
-import { attachGeminiBridge, classifyNonSpeech } from './gemini_bridge.js';
+import { attachGeminiBridge, classifyNonSpeech, createGeminiSession } from './gemini_bridge.js';
+import { linearToMulawSample } from './audio.js';
 
 class MockWebSocket extends EventEmitter {
   constructor(url) {
@@ -152,6 +153,77 @@ for (const sample of [
 
   twilioWs.emit('close');
   assert.equal(finished, true);
+}
+
+// 5. Pre-connect + pre-ready audio buffering + 100ms batching + realtimeInput.audio + speak-first + thinkingBudget
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+
+  let geminiWs = null;
+  const callRecord = {
+    callId: 'pre123',
+    callSid: 'CA0002',
+    goal: 'Ask about dinner',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+
+  const session = createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 0,
+    createWebSocket: (url) => {
+      geminiWs = new MockWebSocket(url);
+      return geminiWs;
+    },
+  });
+
+  // Gemini opens and completes setup BEFORE Twilio even attaches
+  geminiWs.open();
+  assert.equal(geminiWs.sent[0].setup?.generationConfig?.thinkingConfig?.thinkingBudget, -1);
+
+  // Attach Twilio; send 2 frames before setupComplete, then setupComplete, then 5 frames for 100ms batch
+  session.attachTwilio(twilioWs);
+  const frameB64 = Buffer.alloc(160, linearToMulawSample(100)).toString('base64');
+
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ1', callSid: 'CA0002' } });
+  twilioWs.receive({ event: 'media', media: { payload: frameB64 } });
+  twilioWs.receive({ event: 'media', media: { payload: frameB64 } });
+
+  // Not ready yet: no realtimeInput or clientContent sent
+  assert.equal(geminiWs.sent.length, 1);
+
+  geminiWs.receive({ setupComplete: {} });
+
+  // Expect: 1 flushed pending audio batch (2 frames = 1280 bytes) + 1 speak-first clientContent
+  const audioMsgs = geminiWs.sent.filter((m) => m.realtimeInput?.audio);
+  assert.equal(audioMsgs.length, 1);
+  assert.equal(audioMsgs[0].realtimeInput.audio.mimeType, 'audio/pcm;rate=16000');
+  assert.equal(Buffer.from(audioMsgs[0].realtimeInput.audio.data, 'base64').length, 1280);
+  assert.equal(geminiWs.sent.filter((m) => m.mediaChunks).length, 0);
+
+  const clientMsgs = geminiWs.sent.filter((m) => m.clientContent);
+  assert.equal(clientMsgs.length, 1);
+  assert.equal(clientMsgs[0].clientContent.turnComplete, true);
+
+  // Send 5 x 20ms frames -> batched into 1 x 100ms (3200 bytes) realtimeInput.audio
+  for (let i = 0; i < 4; i++) {
+    twilioWs.receive({ event: 'media', media: { payload: frameB64 } });
+  }
+  assert.equal(geminiWs.sent.filter((m) => m.realtimeInput?.audio).length, 1);
+  twilioWs.receive({ event: 'media', media: { payload: frameB64 } });
+
+  const allAudio = geminiWs.sent.filter((m) => m.realtimeInput?.audio);
+  assert.equal(allAudio.length, 2);
+  assert.equal(Buffer.from(allAudio[1].realtimeInput.audio.data, 'base64').length, 3200);
+
+  twilioWs.emit('close');
 }
 
 console.log('All Gemini bridge tests passed!');

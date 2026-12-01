@@ -2,6 +2,12 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-01 Gemini pre-connect, buffering, speak-first, and audio batching
+- Added `createGeminiSession` in `src/gemini_bridge.js` + `bridge.preconnect(callId)` in `src/server.js` / `src/call.js` so Gemini Live connects while Twilio dials.
+- Buffered pre-ready Twilio `media` frames (up to 4s) and flushed on `setupComplete`; switched from deprecated `realtimeInput.mediaChunks` to `realtimeInput.audio` with 100ms (5-frame) batching to prevent `1007` drops and reduce WS overhead.
+- Added speak-first `clientContent` greeting trigger (`500ms` after stream start if no turn activity yet) and `thinkingConfig.thinkingBudget: -1` (dynamic thinking, overridable via `GEMINI_THINKING_BUDGET`).
+- Added unit tests for pre-connect, buffering, batching, speak-first, and `thinkingBudget` in `src/test_gemini_bridge.js`.
+
 ## 2026-12-01 Silence filtering & faster VAD in Gemini bridge
 - Replaced `isHoldMusicOrNoise()` with `classifyNonSpeech()` in `src/gemini_bridge.js` so `[silence]`, `<noise>`, and punctuation-only fragments are ignored rather than logged as `(Hold music)`.
 - Added `realtimeInputConfig.automaticActivityDetection` (`silenceDurationMs: 450`, `prefixPaddingMs: 200`, `END_SENSITIVITY_HIGH`, `START_SENSITIVITY_HIGH`) to reduce turn-taking latency.
