@@ -62,7 +62,7 @@ export function createGeminiSession({
   apiKey,
   model,
   voice,
-  thinkingBudget = Number(process.env.GEMINI_THINKING_BUDGET ?? -1),
+  thinkingBudget = Number(process.env.GEMINI_THINKING_BUDGET ?? 0),
   speakFirstDelayMs = 500,
   onHangupRequested,
   onUpdate,
@@ -94,6 +94,17 @@ export function createGeminiSession({
   let currentSpeaker = null;
   let currentText = '';
   let currentOtherSpeakerName = null;
+
+  const stats = (callRecord.stats = callRecord.stats || {
+    mediaFramesIn: 0,
+    audioBatchesSent: 0,
+    serverContentCount: 0,
+    inputTranscriptionCount: 0,
+    lastMediaAt: null,
+    lastAudioSentAt: null,
+    lastServerContentAt: null,
+    lastInputTranscriptionAt: null,
+  });
 
   const notifyUpdate = () => {
     if (onUpdate) {
@@ -176,6 +187,8 @@ export function createGeminiSession({
   const sendPcmBatch = (frames) => {
     if (!frames.length) return;
     const combined = Buffer.concat(frames);
+    stats.audioBatchesSent++;
+    stats.lastAudioSentAt = new Date().toISOString();
     sendToGemini({
       realtimeInput: {
         audio: {
@@ -405,6 +418,8 @@ export function createGeminiSession({
       // Handle audio & transcripts from Gemini
       const sc = msg.serverContent;
       if (sc) {
+        stats.serverContentCount++;
+        stats.lastServerContentAt = new Date().toISOString();
         if (sc.inputTranscription?.text || sc.outputTranscription?.text || sc.modelTurn?.parts?.length) {
           sawAnyTurnActivity = true;
           cancelSpeakFirst();
@@ -418,6 +433,8 @@ export function createGeminiSession({
         }
 
         if (sc.inputTranscription?.text) {
+          stats.inputTranscriptionCount++;
+          stats.lastInputTranscriptionAt = stats.lastServerContentAt;
           appendTranscript('them', sc.inputTranscription.text);
         }
         if (sc.outputTranscription?.text) {
@@ -565,6 +582,8 @@ export function createGeminiSession({
         console.log(`[CALL ${callRecord.callId}] Twilio stream started (streamSid=${streamSid})`);
         maybeScheduleSpeakFirst();
       } else if (msg.event === 'media') {
+        stats.mediaFramesIn++;
+        stats.lastMediaAt = new Date().toISOString();
         const pcm16kB64 = twilioMulaw8kToGeminiPcm16k(msg.media?.payload || '');
         if (!pcm16kB64) return;
         const pcmBuf = Buffer.from(pcm16kB64, 'base64');
