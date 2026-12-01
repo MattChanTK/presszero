@@ -2,6 +2,10 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-01 MCP server tests
+- Added zero-dep stdio test suite `src/test_mcp_server.js` covering JSON-RPC framing (`initialize`, `ping`, `tools/list`, malformed JSON, notifications, unknown method), `list_call_logs`, `read_call_log`, and tool arg validation.
+- Added `PRESSZERO_LOGS_DIR` env override in `src/mcp_server.js` so tests run against a temp directory; wired into `KIT_CHECKS`, `package.json` (`test-mcp`), `docs/TESTING.md`, and `docs/CODE_OVERVIEW.md`.
+
 ## 2026-12-01 dev-kit v1.1.0
 - Upgraded `kit/` `v1.0.0` -> `v1.1.0` with `--no-ops` (no QA dashboard or self-hosted runner management in this repo; covers `v1.0.1` `kit_selftest.sh` skip when `kit/` is unchanged).
 - Updated renamed references outside `kit/`: `lint_ops.py` -> `lint_repo.py` (`kit.env`, `kit.env.example`), `mac_runner.sh` -> `kit/ops/setup_mac_runner.sh` (`.github/workflows/tests.yml`), and marked QA dashboard as ops add-on in `AGENTS.md`.

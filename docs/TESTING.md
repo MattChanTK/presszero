@@ -5,5 +5,6 @@ Each suite: what it covers, when it runs, what it blocks. `kit/tools/check.sh` r
 | Suite | Covers | Runs | Blocks |
 |---|---|---|---|
 | `node src/test_audio.js` | μ-law/PCM sizing, DTMF synthesis | `kit/tools/check.sh` (via `KIT_CHECKS`), CI `tests` | merge (`tests` required) |
+| `node src/test_mcp_server.js` | stdio MCP JSON-RPC framing, `list_call_logs`, `read_call_log`, arg validation | `kit/tools/check.sh` (via `KIT_CHECKS`), CI `tests` | merge (`tests` required) |
 | kit self-tests | kit tools | `kit/tools/check.sh`, CI `tests` | merge |
 | Manual call | end-to-end call via `npm run call` | by hand only; bills Twilio + Gemini, ask first | — |

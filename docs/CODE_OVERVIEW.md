@@ -12,3 +12,4 @@ Node.js 20+, ESM, no build step. Deps: `dotenv`, `twilio`, `ws`. Entry points in
 | [`src/audio.js`](code/audio.md) | pure-JS μ-law 8k <-> PCM 16k/24k transcoding, DTMF tone synthesis | audio formats, DTMF |
 | [`src/mcp_server.js`](code/mcp-server.md) | zero-dep stdio MCP server: `place_phone_call` (async), `list_call_logs`, `read_call_log` | MCP tools |
 | `src/test_audio.js` | assert-based audio + DTMF tests (run by `kit/tools/check.sh`) | |
+| `src/test_mcp_server.js` | zero-dep stdio MCP JSON-RPC + log tool tests (run by `kit/tools/check.sh`) | |
