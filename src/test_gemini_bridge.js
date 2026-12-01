@@ -186,7 +186,7 @@ for (const sample of [
 
   // Gemini opens and completes setup BEFORE Twilio even attaches
   geminiWs.open();
-  assert.equal(geminiWs.sent[0].setup?.generationConfig?.thinkingConfig?.thinkingBudget, 0);
+  assert.equal(geminiWs.sent[0].setup?.generationConfig?.thinkingConfig?.thinkingBudget, -1);
 
   // Attach Twilio; send 2 frames before setupComplete, then setupComplete, then 5 frames for 100ms batch
   session.attachTwilio(twilioWs);

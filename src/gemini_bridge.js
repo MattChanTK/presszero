@@ -62,7 +62,7 @@ export function createGeminiSession({
   apiKey,
   model,
   voice,
-  thinkingBudget = Number(process.env.GEMINI_THINKING_BUDGET ?? 0),
+  thinkingBudget = Number(process.env.GEMINI_THINKING_BUDGET ?? -1),
   speakFirstDelayMs = 500,
   onHangupRequested,
   onUpdate,
