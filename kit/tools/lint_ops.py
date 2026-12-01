@@ -143,9 +143,11 @@ def find_doc_files():
             for name in files:
                 if name.endswith(".md"):
                     yield os.path.join(dirpath, name)
-    for name in ("CLAUDE.md", "README.md"):
+    seen = set()
+    for name in ("AGENTS.md", "CLAUDE.md", "README.md"):   # CLAUDE.md is usually a link to AGENTS.md: check once
         path = repo_path(name)
-        if os.path.isfile(path):
+        if os.path.isfile(path) and os.path.realpath(path) not in seen:
+            seen.add(os.path.realpath(path))
             yield path
 
 

@@ -54,13 +54,36 @@ check "contribute: branch keeps kit/ios" 'g -C "$dk" cat-file -e fix-x:kit/ios/a
 if [ -f "$root/../install.sh" ]; then
     src=$tmp/src; g clone -q "$dk" "$src"; g -C "$src" checkout -q v9.0.0
     cp "$root/../install.sh" "$src/"; mkdir -p "$src/templates/core" "$src/templates/ios"
-    echo 'KIT_PROJECT="myproject"' > "$src/templates/core/kit.env.example"; echo '## iOS (kit/ios/)' > "$src/templates/ios/CLAUDE.ios.md"
-    touch "$src/templates/core/CLAUDE.md"
-    mkdir -p "$tmp/i1" "$tmp/i2"; g -C "$tmp/i1" init -q; g -C "$tmp/i2" init -q
+    echo 'KIT_PROJECT="myproject"' > "$src/templates/core/kit.env.example"; echo '## iOS (kit/ios/)' > "$src/templates/ios/AGENTS.ios.md"
+    echo '# template rules' > "$src/templates/core/AGENTS.md"
+    mkdir -p "$tmp/i1" "$tmp/i2" "$tmp/i3"; g -C "$tmp/i1" init -q; g -C "$tmp/i2" init -q; g -C "$tmp/i3" init -q
     "$src/install.sh" "$tmp/i1" > /dev/null
     check "install: no kit/ios without --ios" '[ -d "$tmp/i1/kit/tools" ] && [ ! -e "$tmp/i1/kit/ios" ]'
+    check "install: AGENTS.md from template" 'grep -q "template rules" "$tmp/i1/AGENTS.md"'
+    check "install: CLAUDE.md links to AGENTS.md, no GEMINI.md" '[ "$(readlink "$tmp/i1/CLAUDE.md")" = AGENTS.md ] && [ ! -e "$tmp/i1/GEMINI.md" ] && [ ! -L "$tmp/i1/GEMINI.md" ]'
+    check "agent_rules --check: passes after install" '"$tmp/i1/kit/tools/agent_rules.sh" --check "$tmp/i1" > /dev/null'
     "$src/install.sh" "$tmp/i2" --ios > /dev/null
     check "install --ios: has kit/ios" '[ -f "$tmp/i2/kit/ios/addon.txt" ]'
+    check "install --ios: iOS section in AGENTS.md, seen through CLAUDE.md" 'grep -q "^## iOS (kit/ios/)" "$tmp/i2/CLAUDE.md"'
+    echo '# my rules' > "$tmp/i3/CLAUDE.md"; g -C "$tmp/i3" add CLAUDE.md; g -C "$tmp/i3" commit -qm rules
+    "$src/install.sh" "$tmp/i3" > /dev/null
+    check "install: existing CLAUDE.md moved to AGENTS.md, template not copied" 'grep -q "my rules" "$tmp/i3/AGENTS.md" && ! grep -q "template rules" "$tmp/i3/AGENTS.md"'
+    check "install: existing repo gets the link" '[ "$(readlink "$tmp/i3/CLAUDE.md")" = AGENTS.md ]'
 fi
+
+# agent_rules.sh on its own.
+ar=$root/tools/agent_rules.sh
+mkdir -p "$tmp/a1" "$tmp/a2"; g -C "$tmp/a1" init -q; g -C "$tmp/a2" init -q
+echo '# rules' > "$tmp/a1/CLAUDE.md"
+check "agent_rules --check: plain CLAUDE.md fails" '! "$ar" --check "$tmp/a1" > /dev/null'
+check "agent_rules --check: changes nothing" '[ -f "$tmp/a1/CLAUDE.md" ] && [ ! -L "$tmp/a1/CLAUDE.md" ] && [ ! -e "$tmp/a1/AGENTS.md" ]'
+"$ar" "$tmp/a1" > /dev/null
+check "agent_rules: moves and links" 'grep -q "# rules" "$tmp/a1/AGENTS.md" && [ "$(readlink "$tmp/a1/CLAUDE.md")" = AGENTS.md ] && [ ! -e "$tmp/a1/GEMINI.md" ]'
+check "agent_rules: second run is a no-op" '[ -z "$("$ar" "$tmp/a1")" ]'
+echo '# a' > "$tmp/a2/AGENTS.md"; echo '# gemini only' > "$tmp/a2/GEMINI.md"
+check "agent_rules: GEMINI.md next to AGENTS.md fails (Antigravity would load both)" '! "$ar" "$tmp/a2" > /dev/null'
+check "agent_rules: never touches that file" 'grep -q "gemini only" "$tmp/a2/GEMINI.md" && [ "$(readlink "$tmp/a2/CLAUDE.md")" = AGENTS.md ]'
+rm "$tmp/a2/GEMINI.md"; ln -s AGENTS.md "$tmp/a2/GEMINI.md"
+check "agent_rules --check: GEMINI.md link also fails" '! "$ar" --check "$tmp/a2" > /dev/null'
 
 if [ $fails -eq 0 ]; then echo "PASS $checks kit.sh checks"; else echo "FAIL $fails of $checks kit.sh checks"; exit 1; fi

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Pushes to GitHub after listing the commits and scanning them for secrets. Ask the user before running it (CLAUDE.md).
+# Pushes to GitHub after listing the commits and scanning them for secrets. Ask the user before running it (AGENTS.md).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 git fetch -q origin 2>/dev/null

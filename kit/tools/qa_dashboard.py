@@ -283,7 +283,7 @@ import scrub_report
 
 
 def local_secret_values():
-    """Values from the git-ignored CLAUDE.local.md / .env.local (DEVICE, TEAM, keys), via scan_secrets."""
+    """Values from the git-ignored CLAUDE.local.md / secret env files (DEVICE, TEAM, keys), via scan_secrets."""
     roots = [ROOT]
     try:
         common = subprocess.run(["git", "-C", ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -297,7 +297,7 @@ def local_secret_values():
         import scan_secrets
         values = {}
         for r in roots:
-            values.update(scan_secrets.local_values(os.path.join(r, "CLAUDE.local.md"), os.path.join(r, ".env.local")))
+            values.update(scan_secrets.local_values(*scan_secrets.local_files(r)))
         return sorted(set(values.values()), key=len, reverse=True)
     except Exception:
         return []
