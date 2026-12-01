@@ -194,7 +194,7 @@ fi
 # tools/*.sh must take a lane or be added here.
 lane_allowed() {
     case "$1" in
-        check.sh|commit.sh|kit.sh|dashboard_url.sh|test_swift_gate.sh|test_qa.sh|test_check_layouts.sh) return 0 ;;
+        agent_rules.sh|check.sh|commit.sh|kit.sh|dashboard_url.sh|test_swift_gate.sh|test_qa.sh|test_check_layouts.sh) return 0 ;;
         fetch_test_photos.sh|lane.sh|lib.sh|mac_pass_check.sh) return 0 ;;
         mac_runner.sh|mail_report.sh|openrouter_usage.sh|protect_main.sh|push.sh) return 0 ;;
         run_js.sh|swift_gate.sh|test_cache.sh) return 0 ;;

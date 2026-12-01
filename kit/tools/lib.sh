@@ -4,13 +4,16 @@
 KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$(git -C "$KIT_DIR" rev-parse --show-toplevel)"
 
+[ -z "${KIT_NO_ENV:-}" ] && [ -f kit.env ] && { set -a; source kit.env; set +a; }
+
 # A new worktree has no git-ignored files: copy the setup files from the main checkout. One already there is kept.
+# KIT_SECRET_ENV_FILES (kit.env) lists the git-ignored env files with secrets; default .env.local.
 main_checkout=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)")
-for setup_file in CLAUDE.local.md .env.local; do
+for setup_file in CLAUDE.local.md ${KIT_SECRET_ENV_FILES:-.env.local}; do
+    setup_file=${setup_file%,}
     if [ ! -f "$setup_file" ] && [ -f "$main_checkout/$setup_file" ]; then cp -p "$main_checkout/$setup_file" "$setup_file"; fi
 done
 
-[ -z "${KIT_NO_ENV:-}" ] && [ -f kit.env ] && { set -a; source kit.env; set +a; }
 [ -z "${KIT_NO_ENV:-}" ] && [ -f .env.local ] && { set -a; source .env.local; set +a; }
 
 # load_local KEY…: export each KEY=value line from the git-ignored CLAUDE.local.md; exit if one is missing.

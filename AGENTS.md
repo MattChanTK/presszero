@@ -1,8 +1,8 @@
 # PressZero
 
 Outbound AI phone caller + stdio MCP server. Node.js 20+ (ESM, no build step), Twilio Media Streams <-> Gemini Live API, Cloudflare tunnel. Runs on macOS or Linux.
-Rules for every coding agent (Claude Code, Antigravity, Gemini CLI, Codex, Cursor…). `CLAUDE.md` and `GEMINI.md` are symlinks to this file: edit AGENTS.md only.
-Shared tooling: `kit/` = dev-kit at the tag in `kit/VERSION` (see Kit below). Settings the tools read: `kit.env`. Secrets: git-ignored `.env` (app keys: Gemini, Twilio, Cloudflare; template `.env.example`), `.env.local` and `CLAUDE.local.md`, never committed. Note: kit secret scan and worktree setup read `.env.local`, not `.env`.
+Rules for every coding agent (Claude Code, Antigravity, Gemini CLI, Codex, Cursor…). Edit AGENTS.md only: `CLAUDE.md` is a symlink to it and `.gemini/settings.json` points Gemini CLI here (`kit/tools/agent_rules.sh --check`). No GEMINI.md: Antigravity would load it on top of this file.
+Shared tooling: `kit/` = dev-kit at the tag in `kit/VERSION` (see Kit below). Settings the tools read: `kit.env`. Secrets: git-ignored `.env` (app keys: Gemini, Twilio, Cloudflare; template `.env.example`), `.env.local` and `CLAUDE.local.md`, never committed. The kit secret scan and worktree setup cover both (`KIT_SECRET_ENV_FILES` in kit.env).
 File map: docs/CODE_OVERVIEW.md and docs/code/ (keep updated when files change).
 Words with a set meaning: docs/GLOSSARY.md. Read before naming things or writing copy; add a row when you coin a term.
 
@@ -21,7 +21,7 @@ Every call re-reads the whole conversation, so long sessions cost the most. Auto
 ## One worktree per session
 Several sessions run at once; each works apart.
 - **Start:** before changing files, make a worktree on a new branch from main: `kit/tools/worktree.sh create <name>`. Read-only work needs none.
-- **Setup:** `kit/tools/lib.sh` copies `CLAUDE.local.md` and `.env.local` from the main checkout into a worktree. `kit/tools/scan_secrets.py` fails if `CLAUDE.local.md` is missing.
+- **Setup:** `kit/tools/lib.sh` copies `CLAUDE.local.md` and `.env.local` (plus any file in `KIT_SECRET_ENV_FILES`) from the main checkout into a worktree. `kit/tools/scan_secrets.py` fails if `CLAUDE.local.md` is missing.
 - **Finish:** `kit/tools/check.sh`, commit on the branch (`kit/tools/commit.sh`), push (ask first). Do not merge.
 - **Clean up:** `kit/tools/worktree.sh prune` removes merged, clean worktrees. `remove <name>` refuses a dirty tree without `--force`.
 - **Conflicts:** in CHANGELOG and other newest-first docs, keep both entries. Unclear code conflict or someone else's uncommitted work: stop and ask; never discard it.
@@ -55,7 +55,7 @@ A layout-check failure (missing dump, timeout) is real: bring it to Matthew, don
 - `python3 kit/tools/scrub_report.py`: scrub logs before sharing. Never print keys, tokens, device IDs, team IDs, or emails.
 
 ## Secrets
-Never print or commit keys. Never copy `.env.local`, `CLAUDE.local.md`, or key files (*.p8, *.pem) anywhere tracked.
+Never print or commit keys. Never copy `.env`, `.env.local`, `CLAUDE.local.md`, or key files (*.p8, *.pem) anywhere tracked.
 
 ## Kit (shared dev-kit, versioned)
 `kit/` is a copy of github.com/MattChanTK/dev-kit at the tag in `kit/VERSION`. Other projects use it too.

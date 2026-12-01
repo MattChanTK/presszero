@@ -16,6 +16,8 @@ kit_test python3 -I $KIT_DIR/tools/test_scan_secrets.py
 kit_test python3 -I $KIT_DIR/tools/test_scrub_report.py
 kit_test python3 -I $KIT_DIR/tools/test_roll_changelog.py
 [ -f docs/CHANGELOG.md ] && run "Kit:    " python3 $KIT_DIR/tools/roll_changelog.py --check
+# One copy of the agent rules (AGENTS.md; CLAUDE.md a link to it; no GEMINI.md).
+{ [ -e AGENTS.md ] || [ -e CLAUDE.md ]; } && run "Kit:    " "$KIT_DIR/tools/agent_rules.sh" --check .
 kit_test $KIT_DIR/tools/test_worktree.sh
 kit_test $KIT_DIR/tools/test_lane.sh
 kit_test $KIT_DIR/tools/test_qa.sh
