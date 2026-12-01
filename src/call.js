@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import twilio from 'twilio';
-import { startBridgeServer } from './server.js';
+import { startBridgeServer, saveCallLog } from './server.js';
 
 function parseArgs(argv) {
   const args = {};
@@ -40,6 +40,78 @@ Options:
   --public-url <url>    Override PUBLIC_URL (skips auto cloudflared tunnel)
   --dry-run             Validate config and print system prompt without calling
 `);
+}
+
+async function waitForTunnelReady(publicUrl, timeoutMs = 25000) {
+  const healthUrl = `${publicUrl.replace(/\/$/, '')}/health`;
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = 'no response';
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(healthUrl);
+      if (res.ok) return;
+      lastErr = `HTTP ${res.status}`;
+    } catch (err) {
+      lastErr = err.message;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error(`Tunnel ${healthUrl} did not become healthy within ${timeoutMs / 1000}s (last error: ${lastErr})`);
+}
+
+function startNamedCloudflaredTunnel(token) {
+  const proc = spawn('cloudflared', ['tunnel', '--no-autoupdate', 'run', '--token', token], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  proc.stderr.on('data', (d) => {
+    const line = d.toString().trim();
+    if (line.includes('ERR') || line.includes('failed')) {
+      console.error(`[cloudflared] ${line}`);
+    }
+  });
+  return { proc };
+}
+
+function startLocalhostRunTunnel(port) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(
+      'ssh',
+      [
+        '-o', 'StrictHostKeyChecking=no',
+        '-o', 'ServerAliveInterval=30',
+        '-o', 'ExitOnForwardFailure=yes',
+        '-R', `80:127.0.0.1:${port}`,
+        'nokey@localhost.run',
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let resolved = false;
+    const timeout = setTimeout(() => {
+      if (!resolved) {
+        proc.kill();
+        reject(new Error('Timed out waiting for localhost.run tunnel URL (20s).'));
+      }
+    }, 20000);
+
+    const onOutput = (data) => {
+      const text = data.toString();
+      const match = text.match(/https:\/\/[a-z0-9-]+\.lhr\.life/i);
+      if (match && !resolved) {
+        resolved = true;
+        clearTimeout(timeout);
+        resolve({ url: match[0], proc });
+      }
+    };
+
+    proc.stdout.on('data', onOutput);
+    proc.stderr.on('data', onOutput);
+    proc.on('error', (err) => {
+      if (!resolved) {
+        clearTimeout(timeout);
+        reject(new Error(`Failed to start localhost.run ssh tunnel (${err.message}).`));
+      }
+    });
+  });
 }
 
 function startCloudflaredTunnel(port) {
@@ -161,35 +233,10 @@ async function main() {
   };
   callsMap.set(callId, callRecord);
 
-  // Start local bridge first, then tunnel (if needed)
-  let bridge;
-  if (!publicUrl) {
-    console.log(`Starting local server on port ${port} + Cloudflare Quick Tunnel...`);
-    bridge = await startBridgeServer({
-      port,
-      publicUrl: '', // updated once tunnel starts
-      geminiApiKey,
-      model,
-      voice,
-      twilioClient,
-      callsMap,
-      onCallDone: (record, paths) => {
-        if (!doneFired) {
-          doneFired = true;
-          resolveDone({ record, paths });
-        }
-      },
-    });
-    const tunnel = await startCloudflaredTunnel(port);
-    publicUrl = tunnel.url;
-    tunnelProc = tunnel.proc;
-    // Restarting isn't needed if we pass a mutable ref — instead let's restart cleanly with publicUrl
-    await bridge.close();
-  }
-
-  bridge = await startBridgeServer({
+  // Start local bridge ONCE (never close/restart while cloudflared is attached)
+  const bridge = await startBridgeServer({
     port,
-    publicUrl,
+    getPublicUrl: () => publicUrl,
     geminiApiKey,
     model,
     voice,
@@ -203,8 +250,35 @@ async function main() {
     },
   });
 
-  console.log(`Bridge live at ${publicUrl}`);
-  console.log(`Dialing ${args.to} from ${twilioFrom} (callId=${callId})...`);
+  const cfTunnelToken = process.env.CLOUDFLARE_TUNNEL_TOKEN || '';
+
+  if (publicUrl && cfTunnelToken) {
+    console.log(`Starting local server on port ${port} + Named Cloudflare Tunnel (${publicUrl})...`);
+    const tunnel = startNamedCloudflaredTunnel(cfTunnelToken);
+    tunnelProc = tunnel.proc;
+  } else if (!publicUrl) {
+    console.log(`Starting local server on port ${port} + Cloudflare Quick Tunnel...`);
+    try {
+      const tunnel = await startCloudflaredTunnel(port);
+      publicUrl = tunnel.url;
+      tunnelProc = tunnel.proc;
+    } catch (cfErr) {
+      console.warn(`Cloudflare Quick Tunnel failed (${cfErr.message}). Falling back to localhost.run SSH tunnel...`);
+      const fallback = await startLocalhostRunTunnel(port);
+      publicUrl = fallback.url;
+      tunnelProc = fallback.proc;
+    }
+  }
+
+  console.log(`Bridge live at ${publicUrl} (verifying tunnel reachability...)`);
+  try {
+    await waitForTunnelReady(publicUrl);
+  } catch (err) {
+    if (tunnelProc) tunnelProc.kill();
+    await bridge.close();
+    throw err;
+  }
+  console.log(`Tunnel healthy! Dialing ${args.to} from ${twilioFrom} (callId=${callId})...`);
 
   const cleanPublic = publicUrl.replace(/\/$/, '');
   const call = await twilioClient.calls.create({
@@ -218,7 +292,27 @@ async function main() {
   });
 
   callRecord.callSid = call.sid;
+  const initialPaths = saveCallLog(callRecord);
   console.log(`Twilio Call SID: ${call.sid} (press Ctrl+C to hang up immediately)`);
+  console.log(`Live transcript: ${initialPaths.mdPath}`);
+
+  // Safety net: poll Twilio every 20s in case a webhook failed so call.js never hangs forever
+  const statusPoll = setInterval(async () => {
+    if (doneFired || !callRecord.callSid) return;
+    try {
+      const latest = await twilioClient.calls(callRecord.callSid).fetch();
+      if (['completed', 'busy', 'no-answer', 'failed', 'canceled'].includes(latest.status)) {
+        callRecord.twilioStatus = latest.status;
+        if (!callRecord.endedAt) callRecord.endedAt = new Date().toISOString();
+        const paths = saveCallLog(callRecord);
+        if (!doneFired) {
+          doneFired = true;
+          resolveDone({ record: callRecord, paths });
+        }
+      }
+    } catch {}
+  }, 20000);
+  statusPoll.unref();
 
   const shutdown = async () => {
     if (callRecord.callSid && !callRecord.endedAt) {

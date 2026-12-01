@@ -58,6 +58,11 @@ const TOOLS = [
           type: 'number',
           description: 'Safety hangup timeout in minutes (default: 30).',
         },
+        wait: {
+          type: 'boolean',
+          description:
+            'If true, wait for the call to finish before returning (only for short calls < 2 min). Defaults to false: starts the call in the background, waits for Twilio to dial, and returns callId + live log path immediately so long holds never hit MCP timeouts.',
+        },
         dry_run: {
           type: 'boolean',
           description: 'If true, validate config and print the system prompt without dialing.',
@@ -107,22 +112,26 @@ function sendError(id, code, message) {
   sendMessage({ jsonrpc: '2.0', id, error: { code, message } });
 }
 
+function buildCliArgsAndEnv(args) {
+  const cliArgs = [CALL_SCRIPT, '--to', String(args.to), '--goal', String(args.goal)];
+  if (args.context) cliArgs.push('--context', String(args.context));
+  if (args.context_file) cliArgs.push('--context-file', String(args.context_file));
+  if (args.caller_name) cliArgs.push('--caller-name', String(args.caller_name));
+  if (args.voice) cliArgs.push('--voice', String(args.voice));
+  if (args.max_minutes) cliArgs.push('--max-minutes', String(args.max_minutes));
+  if (args.dry_run) cliArgs.push('--dry-run');
+
+  const localBin = process.env.HOME ? path.join(process.env.HOME, '.local', 'bin') : '';
+  const env = {
+    ...process.env,
+    PATH: [localBin, process.env.PATH || '/usr/local/bin:/usr/bin:/bin'].filter(Boolean).join(':'),
+  };
+  return { cliArgs, env };
+}
+
 function runCallCli(args) {
   return new Promise((resolve) => {
-    const cliArgs = [CALL_SCRIPT, '--to', String(args.to), '--goal', String(args.goal)];
-    if (args.context) cliArgs.push('--context', String(args.context));
-    if (args.context_file) cliArgs.push('--context-file', String(args.context_file));
-    if (args.caller_name) cliArgs.push('--caller-name', String(args.caller_name));
-    if (args.voice) cliArgs.push('--voice', String(args.voice));
-    if (args.max_minutes) cliArgs.push('--max-minutes', String(args.max_minutes));
-    if (args.dry_run) cliArgs.push('--dry-run');
-
-    const localBin = process.env.HOME ? path.join(process.env.HOME, '.local', 'bin') : '';
-    const env = {
-      ...process.env,
-      PATH: [localBin, process.env.PATH || '/usr/local/bin:/usr/bin:/bin'].filter(Boolean).join(':'),
-    };
-
+    const { cliArgs, env } = buildCliArgsAndEnv(args);
     const proc = spawn(process.execPath, cliArgs, {
       cwd: PROJECT_DIR,
       env,
@@ -143,6 +152,82 @@ function runCallCli(args) {
   });
 }
 
+function startCallDetached(args) {
+  return new Promise((resolve) => {
+    const { cliArgs, env } = buildCliArgsAndEnv(args);
+    const proc = spawn(process.execPath, cliArgs, {
+      cwd: PROJECT_DIR,
+      env,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      proc.stdout.removeAllListeners('data');
+      proc.stderr.removeAllListeners('data');
+      proc.stdout.destroy();
+      proc.stderr.destroy();
+      proc.unref();
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      finish({
+        started: true,
+        pid: proc.pid,
+        stdout: stdout.trim(),
+        stderr: stderr.trim(),
+        note: 'Call process launched; still initializing tunnel/Twilio. Check list_call_logs shortly.',
+      });
+    }, 30000);
+
+    const checkReady = () => {
+      const callIdMatch = stdout.match(/callId=([a-f0-9]+)/i);
+      const sidMatch = stdout.match(/Twilio Call SID:\s*(CA[a-f0-9]+)/i);
+      const logMatch = stdout.match(/Live transcript:\s*(.+\.md)/);
+      if (sidMatch && logMatch) {
+        finish({
+          started: true,
+          pid: proc.pid,
+          callId: callIdMatch ? callIdMatch[1] : null,
+          callSid: sidMatch[1],
+          mdPath: logMatch[1].trim(),
+          stdout: stdout.trim(),
+        });
+      }
+    };
+
+    proc.stdout.on('data', (d) => {
+      stdout += d.toString();
+      checkReady();
+    });
+    proc.stderr.on('data', (d) => {
+      stderr += d.toString();
+    });
+    proc.on('close', (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ started: false, code, stdout: stdout.trim(), stderr: stderr.trim() });
+      }
+    });
+    proc.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ started: false, code: 1, stdout: stdout.trim(), stderr: `${stderr}\n${err.message}`.trim() });
+      }
+    });
+  });
+}
+
 function listLogs(limit = 10) {
   if (!fs.existsSync(LOGS_DIR)) return [];
   const files = fs
@@ -158,6 +243,7 @@ function listLogs(limit = 10) {
       const data = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
       return {
         callId: data.callId,
+        status: data.status || (data.endedAt ? 'completed' : 'in_progress'),
         startedAt: data.startedAt,
         endedAt: data.endedAt,
         to: data.to,
@@ -199,19 +285,58 @@ async function handleToolCall(name, args = {}) {
         content: [{ type: 'text', text: 'Both `to` and `goal` are required.' }],
       };
     }
-    const { code, stdout, stderr } = await runCallCli(args);
-    const mdMatch = stdout.match(/Saved transcript:\s*(.+\.md)/);
-    let outputText = stdout.trim();
-    if (mdMatch && fs.existsSync(mdMatch[1].trim())) {
-      const mdContent = fs.readFileSync(mdMatch[1].trim(), 'utf8');
-      outputText += `\n\n--- SAVED TRANSCRIPT (${mdMatch[1].trim()}) ---\n${mdContent}`;
+
+    // Dry runs or explicit wait=true run synchronously
+    if (args.dry_run || args.wait === true) {
+      const { code, stdout, stderr } = await runCallCli(args);
+      const mdMatch = stdout.match(/Saved transcript:\s*(.+\.md)/);
+      let outputText = stdout.trim();
+      if (mdMatch && fs.existsSync(mdMatch[1].trim())) {
+        const mdContent = fs.readFileSync(mdMatch[1].trim(), 'utf8');
+        outputText += `\n\n--- SAVED TRANSCRIPT (${mdMatch[1].trim()}) ---\n${mdContent}`;
+      }
+      if (stderr.trim()) {
+        outputText += `\n\n--- STDERR ---\n${stderr.trim()}`;
+      }
+      return {
+        isError: code !== 0,
+        content: [{ type: 'text', text: outputText || `Process exited with code ${code}` }],
+      };
     }
-    if (stderr.trim()) {
-      outputText += `\n\n--- STDERR ---\n${stderr.trim()}`;
+
+    // Default for live calls: start detached so long holds never hit MCP tool timeouts
+    const started = await startCallDetached(args);
+    if (!started.started) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `Failed to start call (exit ${started.code}):\n${started.stderr || started.stdout}`,
+          },
+        ],
+      };
     }
     return {
-      isError: code !== 0,
-      content: [{ type: 'text', text: outputText || `Process exited with code ${code}` }],
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              status: 'in_progress',
+              callId: started.callId || null,
+              callSid: started.callSid || null,
+              pid: started.pid,
+              mdPath: started.mdPath || null,
+              note:
+                started.note ||
+                'Call is live in the background. Use `read_call_log` with `call_id` (or `list_call_logs`) at any time to check live progress and final results.',
+            },
+            null,
+            2
+          ),
+        },
+      ],
     };
   }
 

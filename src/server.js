@@ -8,8 +8,29 @@ import { attachGeminiBridge } from './gemini_bridge.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOGS_DIR = path.resolve(__dirname, '..', 'logs');
 
+function writeFileAtomic(filePath, content) {
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, content);
+  fs.renameSync(tmpPath, filePath);
+}
+
+function formatShortTime(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return iso;
+  }
+}
+
 /**
- * Persist call record as both JSON and readable Markdown.
+ * Persist call record atomically as both JSON and readable Markdown.
+ * Safe to call repeatedly during a live call for real-time log inspection.
  */
 export function saveCallLog(callRecord) {
   fs.mkdirSync(LOGS_DIR, { recursive: true });
@@ -18,16 +39,19 @@ export function saveCallLog(callRecord) {
   const jsonPath = path.join(LOGS_DIR, `${baseName}.json`);
   const mdPath = path.join(LOGS_DIR, `${baseName}.md`);
 
-  fs.writeFileSync(jsonPath, JSON.stringify(callRecord, null, 2));
+  const status = callRecord.endedAt ? 'completed' : 'in_progress';
+  const snapshot = { ...callRecord, status, updatedAt: new Date().toISOString() };
+  writeFileAtomic(jsonPath, JSON.stringify(snapshot, null, 2));
 
   const lines = [
     `# Phone Call Log — ${callRecord.to}`,
     '',
+    `- **Status:** \`${status}\``,
     `- **Call ID:** \`${callRecord.callId}\``,
     `- **Twilio Call SID:** \`${callRecord.callSid || 'N/A'}\``,
     `- **Started:** ${callRecord.startedAt}`,
-    `- **Ended:** ${callRecord.endedAt || 'N/A'}`,
-    `- **End Reason:** ${callRecord.endReason || callRecord.twilioStatus || 'unknown'}`,
+    `- **Ended:** ${callRecord.endedAt || '*(in progress)*'}`,
+    `- **End Reason:** ${callRecord.endReason || callRecord.twilioStatus || 'in_progress'}`,
     `- **Goal:** ${callRecord.goal}`,
     '',
   ];
@@ -38,11 +62,23 @@ export function saveCallLog(callRecord) {
 
   lines.push('## Transcript', '');
   if (callRecord.transcript.length === 0) {
-    lines.push('*(No transcript captured)*');
+    lines.push(status === 'in_progress' ? '*(Call in progress — waiting for first turn)*' : '*(No transcript captured)*');
   } else {
     for (const turn of callRecord.transcript) {
-      const who = turn.speaker === 'ai' ? '**AI**' : '**Them**';
-      lines.push(`- ${who}: ${turn.text}`);
+      if (turn.type === 'hold_music') {
+        const startT = formatShortTime(turn.startedAt || turn.time);
+        const endT = formatShortTime(turn.endedAt || turn.time);
+        const range = startT && endT && startT !== endT ? `${startT}–${endT}` : startT;
+        lines.push(`- *(Hold music${range ? ` — ${range}` : ''})*`);
+      } else {
+        const who =
+          turn.speaker === 'ai'
+            ? '**AI**'
+            : turn.speakerName
+              ? `**Them (${turn.speakerName})**`
+              : '**Them**';
+        lines.push(`- ${who}: ${turn.text}`);
+      }
     }
   }
 
@@ -53,7 +89,7 @@ export function saveCallLog(callRecord) {
     }
   }
 
-  fs.writeFileSync(mdPath, lines.join('\n') + '\n');
+  writeFileAtomic(mdPath, lines.join('\n') + '\n');
   return { jsonPath, mdPath };
 }
 
@@ -72,6 +108,7 @@ function xmlEscape(str) {
 export function startBridgeServer({
   port = 8787,
   publicUrl,
+  getPublicUrl,
   geminiApiKey,
   model = 'gemini-2.5-flash-native-audio-latest',
   voice = 'Kore',
@@ -80,7 +117,8 @@ export function startBridgeServer({
   onCallDone,
 }) {
   const getWsBaseUrl = () => {
-    const clean = (publicUrl || '').replace(/\/$/, '');
+    const raw = typeof getPublicUrl === 'function' ? getPublicUrl() : publicUrl;
+    const clean = (raw || '').replace(/\/$/, '');
     return clean.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
   };
 
@@ -126,6 +164,8 @@ export function startBridgeServer({
             if (!record.endedAt) record.endedAt = new Date().toISOString();
             const paths = saveCallLog(record);
             if (onCallDone) onCallDone(record, paths);
+          } else {
+            saveCallLog(record);
           }
         }
         res.writeHead(200);
@@ -170,6 +210,9 @@ export function startBridgeServer({
               console.error(`[CALL ${callId}] Hangup error:`, err.message);
             }
           }
+        },
+        onUpdate: (record) => {
+          saveCallLog(record);
         },
         onFinished: (record) => {
           const paths = saveCallLog(record);
