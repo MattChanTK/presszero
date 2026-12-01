@@ -58,6 +58,11 @@ const TOOLS = [
           type: 'number',
           description: 'Safety hangup timeout in minutes (default: 30).',
         },
+        handoff_to: {
+          type: 'string',
+          description:
+            'Optional E.164 phone number to transfer the live call to (with a private whisper) if a rep insists on speaking directly to the user. Defaults to env HANDOFF_TO_NUMBER.',
+        },
         wait: {
           type: 'boolean',
           description:
@@ -119,6 +124,7 @@ function buildCliArgsAndEnv(args) {
   if (args.caller_name) cliArgs.push('--caller-name', String(args.caller_name));
   if (args.voice) cliArgs.push('--voice', String(args.voice));
   if (args.max_minutes) cliArgs.push('--max-minutes', String(args.max_minutes));
+  if (args.handoff_to) cliArgs.push('--handoff-to', String(args.handoff_to));
   if (args.dry_run) cliArgs.push('--dry-run');
 
   const localBin = process.env.HOME ? path.join(process.env.HOME, '.local', 'bin') : '';

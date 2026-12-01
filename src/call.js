@@ -37,6 +37,7 @@ Options:
   --voice <name>        Gemini Live voice (default: env GEMINI_VOICE or Charon)
   --model <name>        Gemini Live model (default: env GEMINI_LIVE_MODEL)
   --max-minutes <num>   Safety hangup timeout in minutes (default: 30)
+  --handoff-to <E.164>  Your phone number for live call transfer + whisper (default: env HANDOFF_TO_NUMBER)
   --public-url <url>    Override PUBLIC_URL (skips auto cloudflared tunnel)
   --dry-run             Validate config and print system prompt without calling
 `);
@@ -174,18 +175,20 @@ async function main() {
   const port = Number(process.env.PORT || 8787);
   const maxMinutes = Number(args['max-minutes'] || 30);
   const callerName = args['caller-name'] || process.env.CALLER_NAME || 'the caller';
+  const handoffTo = args['handoff-to'] || process.env.HANDOFF_TO_NUMBER || '';
 
   if (args['dry-run']) {
     const { buildSystemPrompt } = await import('./gemini_bridge.js');
     console.log('=== DRY RUN ===');
     console.log(`To: ${args.to}`);
     console.log(`From: ${twilioFrom || '(not set)'}`);
+    console.log(`Handoff To: ${handoffTo || '(disabled)'}`);
     console.log(`Model: ${model} | Voice: ${voice}`);
     console.log(`GEMINI_API_KEY: ${geminiApiKey ? 'set' : 'MISSING'}`);
     console.log(`TWILIO_ACCOUNT_SID: ${twilioSid ? 'set' : 'MISSING'}`);
     console.log(`TWILIO_AUTH_TOKEN: ${twilioToken ? 'set' : 'MISSING'}`);
     console.log('\n--- System Prompt ---\n');
-    console.log(buildSystemPrompt({ goal: args.goal, context, callerName }));
+    console.log(buildSystemPrompt({ goal: args.goal, context, callerName, handoffTo }));
     return;
   }
 
@@ -214,6 +217,7 @@ async function main() {
     callId,
     to: args.to,
     from: twilioFrom,
+    handoffTo,
     callerName,
     goal: args.goal,
     context,

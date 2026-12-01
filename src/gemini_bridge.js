@@ -11,7 +11,10 @@ const GEMINI_LIVE_WS_URL =
 /**
  * Build the default system prompt wrapping the user's call goal and context.
  */
-export function buildSystemPrompt({ goal, context, callerName = 'the caller' }) {
+export function buildSystemPrompt({ goal, context, callerName = 'the caller', handoffTo = '' }) {
+  const handoffRule = handoffTo
+    ? `- If a human rep asks to speak directly to ${callerName}, first politely state ONCE that you are authorized to gather quotes and information on their behalf. If they still insist on speaking directly to ${callerName}, say "One moment, let me transfer you to ${callerName} right now" and call the \`transfer_to_user\` tool with a brief \`whisper_summary\` describing who is on the line and what they need.`
+    : '';
   return [
     `You are a polite, concise, natural-sounding AI assistant making a phone call on behalf of ${callerName}.`,
     '',
@@ -26,11 +29,14 @@ export function buildSystemPrompt({ goal, context, callerName = 'the caller' }) 
     '- If placed on hold or listening to hold music, stay completely silent and wait patiently until a human answers.',
     '- Whenever a human representative introduces themselves or you are transferred to a new person, call `set_speaker_name` with their name (e.g. "David", "Nate (Umbrella)") so the transcript labels speakers clearly.',
     '- When a human answers, briefly state who you are calling for and your exact question.',
+    handoffRule,
     '- ONLY share personal details that the rep explicitly asks for. Never volunteer extra info.',
     '- NEVER share Social Security Numbers, bank/credit card numbers, or authorize binding/purchasing any policy or service.',
     `- If the rep asks for information you do not have or asks to bind/pay, politely say you will confirm with ${callerName} and follow up later.`,
     '- Once you have all the requested numbers/answers (or hit a dead end), thank the rep politely, say goodbye, and call the `end_call` tool with a clear summary of everything learned.',
-  ].join('\n');
+  ]
+    .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+    .join('\n');
 }
 
 /**
@@ -56,7 +62,9 @@ export function attachGeminiBridge({
   apiKey,
   model,
   voice,
+  handoffTo = '',
   onHangupRequested,
+  onTransferRequested,
   onUpdate,
   onFinished,
 }) {
@@ -154,7 +162,9 @@ export function attachGeminiBridge({
     if (closed) return;
     closed = true;
     flushTurn();
-    callRecord.endedAt = new Date().toISOString();
+    if (!callRecord.transferPending) {
+      callRecord.endedAt = new Date().toISOString();
+    }
     if (geminiWs && (geminiWs.readyState === WebSocket.OPEN || geminiWs.readyState === WebSocket.CONNECTING)) {
       geminiWs.close();
     }
@@ -196,6 +206,7 @@ export function attachGeminiBridge({
                   goal: callRecord.goal,
                   context: callRecord.context,
                   callerName: callRecord.callerName,
+                  handoffTo,
                 }),
               },
             ],
@@ -233,6 +244,30 @@ export function attachGeminiBridge({
                     required: ['name'],
                   },
                 },
+                ...(handoffTo
+                  ? [
+                      {
+                        name: 'transfer_to_user',
+                        description:
+                          'Transfer the live phone call directly to the user when the representative insists on speaking with them directly (after stating once that you are authorized).',
+                        parameters: {
+                          type: 'OBJECT',
+                          properties: {
+                            reason: {
+                              type: 'STRING',
+                              description: 'Short reason for transferring (e.g. "rep_requires_direct_verification").',
+                            },
+                            whisper_summary: {
+                              type: 'STRING',
+                              description:
+                                'Brief 1-sentence private whisper played ONLY to the user when they pick up (e.g. "Nate from GEICO Umbrella is on the line and needs to verify you before quoting").',
+                            },
+                          },
+                          required: ['reason', 'whisper_summary'],
+                        },
+                      },
+                    ]
+                  : []),
                 {
                   name: 'end_call',
                   description:
@@ -381,6 +416,35 @@ export function attachGeminiBridge({
               name: fn.name,
               response: { result: `Speaker labeled as: ${name || 'unknown'}` },
             });
+          } else if (fn.name === 'transfer_to_user') {
+            const reason = fn.args?.reason || 'rep_requested_user';
+            const whisperSummary =
+              fn.args?.whisper_summary ||
+              `${currentOtherSpeakerName || 'A representative'} is on the line and needs to speak with you directly.`;
+            console.log(`[TOOL] transfer_to_user(reason="${reason}", whisper="${whisperSummary}")`);
+            hangupPending = true;
+            callRecord.transferPending = true;
+            callRecord.transferReason = reason;
+            callRecord.transferWhisper = whisperSummary;
+            callRecord.endReason = 'transferred_to_user';
+            callRecord.summary = `Transferred live call to ${callRecord.callerName}: ${whisperSummary}`;
+            callRecord.events.push({
+              time: new Date().toISOString(),
+              type: 'transfer_to_user',
+              reason,
+              whisperSummary,
+              handoffTo,
+            });
+            notifyUpdate();
+            responses.push({
+              id: fn.id,
+              name: fn.name,
+              response: { result: 'Transferring call to the user now.' },
+            });
+            // Let the AI finish saying "One moment, transferring you now", then redirect Twilio to <Dial>
+            setTimeout(() => {
+              if (onTransferRequested) onTransferRequested(callSid, whisperSummary);
+            }, 1800);
           } else if (fn.name === 'end_call') {
             const reason = fn.args?.reason || 'completed';
             const summary = fn.args?.summary || '';

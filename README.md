@@ -9,6 +9,7 @@ Give it a phone number, a goal, and an optional brief — it dials out, navigate
 - **Native Speech-to-Speech (Gemini Live API):** Direct audio streaming (`8 kHz μ-law` ↔ `16/24 kHz PCM`) with no STT → LLM → TTS cascade latency.
 - **Automatic IVR Navigation:** Synthesizes clean in-band DTMF keypad tones (`0–9`, `*`, `#`, `w` pause) via the `send_dtmf` tool.
 - **Hold Patience & Barge-In:** Stays silent during hold music/announcements and immediately clears outbound audio when interrupted.
+- **Live Call Transfer + Private Whisper:** Optional `HANDOFF_TO_NUMBER` / `--handoff-to` lets PressZero navigate the phone tree and hold, try once as your authorized assistant, and if a rep insists on speaking to you directly, ring your phone with a 2-second private whisper (*"PressZero handoff: Nate from GEICO Umbrella is on the line"*) before bridging you live.
 - **Zero-Config Tunneling:** Automatically spins up a free Cloudflare Quick Tunnel (`cloudflared`) per call — or use your own `PUBLIC_URL`.
 - **Live Atomic Call Logs:** Flushes every completed turn and DTMF event atomically (`.tmp` + `rename`) to both Markdown (`logs/<timestamp>_<callId>.md`) and JSON (`logs/<timestamp>_<callId>.json`) in real time, collapsing consecutive hold-music noise into clean `*(Hold music)*` captions.
 - **Universal MCP Server:** Zero-dependency stdio MCP server (`src/mcp_server.js`) so Claude Code, Cursor, Antigravity, Windsurf, or any MCP client can start calls asynchronously (no timeout on long holds) and inspect live or completed transcripts as native tools.
@@ -100,6 +101,7 @@ node src/call.js \
 | `--voice <name>` | Gemini Live voice (`Charon`, `Kore`, `Aoede`, `Puck`, `Fenrir`) | `GEMINI_VOICE` or `Charon` |
 | `--model <name>` | Gemini Live model | `gemini-2.5-flash-native-audio-latest` |
 | `--max-minutes <num>` | Safety hangup timeout in minutes | `30` |
+| `--handoff-to <E.164>` | Your phone number for live call transfer + private whisper | `HANDOFF_TO_NUMBER` (disabled) |
 | `--public-url <url>` | Custom public HTTPS URL (skips `cloudflared`) | `PUBLIC_URL` or auto-tunnel |
 | `--dry-run` | Validate config & print system prompt without dialing | `false` |
 

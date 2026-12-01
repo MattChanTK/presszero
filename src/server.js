@@ -116,10 +116,13 @@ export function startBridgeServer({
   callsMap = new Map(),
   onCallDone,
 }) {
-  const getWsBaseUrl = () => {
+  const getHttpBaseUrl = () => {
     const raw = typeof getPublicUrl === 'function' ? getPublicUrl() : publicUrl;
-    const clean = (raw || '').replace(/\/$/, '');
-    return clean.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
+    return (raw || '').replace(/\/$/, '');
+  };
+
+  const getWsBaseUrl = () => {
+    return getHttpBaseUrl().replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
   };
 
   const server = http.createServer((req, res) => {
@@ -144,6 +147,80 @@ export function startBridgeServer({
 </Response>`;
       res.writeHead(200, { 'Content-Type': 'text/xml' });
       res.end(twiml);
+      return;
+    }
+
+    // Twilio redirects here when AI triggers transfer_to_user
+    const transferMatch = url.pathname.match(/^\/transfer\/([^/]+)$/);
+    if (transferMatch) {
+      const callId = decodeURIComponent(transferMatch[1]);
+      const record = callsMap.get(callId);
+      if (!record || !record.handoffTo) {
+        res.writeHead(200, { 'Content-Type': 'text/xml' });
+        res.end('<?xml version="1.0" encoding="UTF-8"?><Response><Say>Unable to transfer right now. Goodbye.</Say><Hangup/></Response>');
+        return;
+      }
+      const base = getHttpBaseUrl();
+      const whisperUrl = `${base}/whisper/${encodeURIComponent(callId)}`;
+      const actionUrl = `${base}/transfer-result/${encodeURIComponent(callId)}`;
+      const callerIdAttr = record.from ? ` callerId="${xmlEscape(record.from)}"` : '';
+      const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Say>Connecting you to ${xmlEscape(record.callerName || 'the caller')} now. Please hold.</Say>
+  <Dial${callerIdAttr} timeout="25" action="${xmlEscape(actionUrl)}" method="POST">
+    <Number url="${xmlEscape(whisperUrl)}" method="POST">${xmlEscape(record.handoffTo)}</Number>
+  </Dial>
+</Response>`;
+      res.writeHead(200, { 'Content-Type': 'text/xml' });
+      res.end(twiml);
+      return;
+    }
+
+    // Private whisper played ONLY to the user when they pick up, before bridging the rep
+    const whisperMatch = url.pathname.match(/^\/whisper\/([^/]+)$/);
+    if (whisperMatch) {
+      const callId = decodeURIComponent(whisperMatch[1]);
+      const record = callsMap.get(callId);
+      const summary = record?.transferWhisper || 'Live call handoff from PressZero.';
+      const twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Say>PressZero handoff. ${xmlEscape(summary)}</Say>
+</Response>`;
+      res.writeHead(200, { 'Content-Type': 'text/xml' });
+      res.end(twiml);
+      return;
+    }
+
+    // Called by Twilio after the <Dial> transfer leg completes (or times out)
+    const transferResultMatch = url.pathname.match(/^\/transfer-result\/([^/]+)$/);
+    if (transferResultMatch && req.method === 'POST') {
+      const callId = decodeURIComponent(transferResultMatch[1]);
+      let body = '';
+      req.on('data', (chunk) => (body += chunk));
+      req.on('end', () => {
+        const params = new URLSearchParams(body);
+        const dialStatus = params.get('DialCallStatus') || 'unknown';
+        const record = callsMap.get(callId);
+        let twiml = '<?xml version="1.0" encoding="UTF-8"?><Response/>';
+        if (record) {
+          record.transferStatus = dialStatus;
+          record.transferPending = false;
+          record.events.push({ time: new Date().toISOString(), type: 'transfer_result', dialStatus });
+          console.log(`[CALL ${callId}] Transfer dial status: ${dialStatus}`);
+          if (['no-answer', 'busy', 'failed', 'canceled'].includes(dialStatus)) {
+            twiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Say>Sorry, ${xmlEscape(record.callerName || 'the caller')} is not available right now and will call back. Goodbye.</Say>
+  <Hangup/>
+</Response>`;
+          }
+          record.endedAt = new Date().toISOString();
+          const paths = saveCallLog(record);
+          if (onCallDone) onCallDone(record, paths);
+        }
+        res.writeHead(200, { 'Content-Type': 'text/xml' });
+        res.end(twiml);
+      });
       return;
     }
 
@@ -202,6 +279,7 @@ export function startBridgeServer({
         apiKey: geminiApiKey,
         model: callRecord.model || model,
         voice: callRecord.voice || voice,
+        handoffTo: callRecord.handoffTo || '',
         onHangupRequested: async (callSid) => {
           if (twilioClient && callSid) {
             try {
@@ -211,12 +289,30 @@ export function startBridgeServer({
             }
           }
         },
+        onTransferRequested: async (callSid) => {
+          if (twilioClient && callSid) {
+            const transferUrl = `${getHttpBaseUrl()}/transfer/${encodeURIComponent(callId)}`;
+            console.log(`[CALL ${callId}] Redirecting Twilio call ${callSid} -> ${transferUrl}`);
+            try {
+              await twilioClient.calls(callSid).update({ url: transferUrl, method: 'POST' });
+            } catch (err) {
+              console.error(`[CALL ${callId}] Transfer error:`, err.message);
+              callRecord.transferPending = false;
+              callRecord.errors.push({ time: new Date().toISOString(), source: 'transfer', message: err.message });
+              const paths = saveCallLog(callRecord);
+              if (onCallDone) onCallDone(callRecord, paths);
+            }
+          }
+        },
         onUpdate: (record) => {
           saveCallLog(record);
         },
         onFinished: (record) => {
           const paths = saveCallLog(record);
-          if (onCallDone) onCallDone(record, paths);
+          // Keep server + tunnel alive while Twilio handles /transfer, /whisper, and /transfer-result
+          if (!record.transferPending && onCallDone) {
+            onCallDone(record, paths);
+          }
         },
       });
     });
