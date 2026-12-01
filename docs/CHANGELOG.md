@@ -2,6 +2,11 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-01 Silence filtering & faster VAD in Gemini bridge
+- Replaced `isHoldMusicOrNoise()` with `classifyNonSpeech()` in `src/gemini_bridge.js` so `[silence]`, `<noise>`, and punctuation-only fragments are ignored rather than logged as `(Hold music)`.
+- Added `realtimeInputConfig.automaticActivityDetection` (`silenceDurationMs: 450`, `prefixPaddingMs: 200`, `END_SENSITIVITY_HIGH`, `START_SENSITIVITY_HIGH`) to reduce turn-taking latency.
+- Added `src/test_gemini_bridge.js` (mock WebSocket) covering `classifyNonSpeech`, VAD setup payload, silence filtering, and hold-music collapsing; wired `npm ci` in `.github/workflows/tests.yml` and added `test-gemini` to `KIT_CHECKS` and `package.json`.
+
 ## 2026-12-01 MCP server tests
 - Added zero-dep stdio test suite `src/test_mcp_server.js` covering JSON-RPC framing (`initialize`, `ping`, `tools/list`, malformed JSON, notifications, unknown method), `list_call_logs`, `read_call_log`, and tool arg validation.
 - Added `PRESSZERO_LOGS_DIR` env override in `src/mcp_server.js` so tests run against a temp directory; wired into `KIT_CHECKS`, `package.json` (`test-mcp`), `docs/TESTING.md`, and `docs/CODE_OVERVIEW.md`.

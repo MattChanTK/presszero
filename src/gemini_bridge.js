@@ -34,17 +34,23 @@ export function buildSystemPrompt({ goal, context, callerName = 'the caller' }) 
 }
 
 /**
- * Detect hold-music / background-noise-only transcription fragments so we can
- * collapse them into clean TV-subtitle-style "(Hold music)" entries.
+ * Classify non-speech transcription fragments so only actual music logs as
+ * "(Hold music)" while pure silence/noise/punctuation is ignored.
  */
-function isHoldMusicOrNoise(text) {
+export function classifyNonSpeech(text) {
   const cleaned = String(text || '').trim();
-  if (!cleaned) return true;
-  // Pure noise/music tags like <noise>, [music], [hold music], [silence], ♪, or punctuation only
-  const stripped = cleaned
-    .replace(/[<\[(]\s*(?:noise|music|hold music|background music|singing|instrumental|silence|inaudible|beep|tone|ringing)\s*[>\])]/gi, '')
-    .replace(/[♪♫♬♩\s.,!?…\-–—_~*]+/g, '');
-  return stripped.length === 0;
+  if (!cleaned) return 'silence';
+  const withoutNoiseOrSilence = cleaned.replace(
+    /[<\[(]\s*(?:noise|silence|inaudible|beep|tone|ringing)\s*[>\])]/gi,
+    ''
+  );
+  if (withoutNoiseOrSilence.replace(/[\s.,!?…\-–—_~*]+/g, '').length === 0) return 'silence';
+  const withoutMusic = withoutNoiseOrSilence.replace(
+    /[<\[(]\s*(?:music|hold music|background music|singing|instrumental)\s*[>\])]/gi,
+    ''
+  );
+  if (withoutMusic.replace(/[♪♫♬♩\s.,!?…\-–—_~*]+/g, '').length === 0) return 'music';
+  return null;
 }
 
 /**
@@ -59,6 +65,7 @@ export function attachGeminiBridge({
   onHangupRequested,
   onUpdate,
   onFinished,
+  createWebSocket = (url) => new WebSocket(url),
 }) {
   let streamSid = null;
   let callSid = callRecord.callSid || null;
@@ -88,7 +95,10 @@ export function attachGeminiBridge({
     if (currentSpeaker && currentText.trim()) {
       const now = new Date().toISOString();
       const text = currentText.trim();
-      if (currentSpeaker === 'them' && isHoldMusicOrNoise(text)) {
+      const nonSpeechType = currentSpeaker === 'them' ? classifyNonSpeech(text) : null;
+      if (nonSpeechType === 'silence') {
+        // Ignore pure silence/noise/punctuation-only turns so they don't appear as hold music
+      } else if (nonSpeechType === 'music') {
         const last = callRecord.transcript[callRecord.transcript.length - 1];
         if (last && last.type === 'hold_music') {
           last.endedAt = now;
@@ -105,6 +115,7 @@ export function attachGeminiBridge({
           });
           console.log('[THEM] (Hold music)');
         }
+        notifyUpdate();
       } else {
         const entry = {
           time: now,
@@ -120,8 +131,8 @@ export function attachGeminiBridge({
               ? `THEM (${currentOtherSpeakerName})`
               : 'THEM';
         console.log(`[${label}] ${entry.text}`);
+        notifyUpdate();
       }
-      notifyUpdate();
     }
     currentSpeaker = null;
     currentText = '';
@@ -164,7 +175,7 @@ export function attachGeminiBridge({
   function connectGemini(isResume = false) {
     if (closed) return;
     geminiReady = false;
-    const ws = new WebSocket(wsUrl);
+    const ws = createWebSocket(wsUrl);
     geminiWs = ws;
 
     ws.on('open', () => {
@@ -181,6 +192,15 @@ export function attachGeminiBridge({
                   voiceName: voice,
                 },
               },
+            },
+          },
+          realtimeInputConfig: {
+            automaticActivityDetection: {
+              disabled: false,
+              prefixPaddingMs: 200,
+              silenceDurationMs: 450,
+              endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+              startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
             },
           },
           inputAudioTranscription: {},

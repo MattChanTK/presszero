@@ -13,3 +13,4 @@ Node.js 20+, ESM, no build step. Deps: `dotenv`, `twilio`, `ws`. Entry points in
 | [`src/mcp_server.js`](code/mcp-server.md) | zero-dep stdio MCP server: `place_phone_call` (async), `list_call_logs`, `read_call_log` | MCP tools |
 | `src/test_audio.js` | assert-based audio + DTMF tests (run by `kit/tools/check.sh`) | |
 | `src/test_mcp_server.js` | zero-dep stdio MCP JSON-RPC + log tool tests (run by `kit/tools/check.sh`) | |
+| `src/test_gemini_bridge.js` | Gemini bridge VAD, silence filtering, and hold-music tests (run by `kit/tools/check.sh`) | |
