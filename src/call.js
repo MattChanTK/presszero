@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import twilio from 'twilio';
-import { startBridgeServer } from './server.js';
+import { startBridgeServer, saveCallLog } from './server.js';
 
 function parseArgs(argv) {
   const args = {};
@@ -40,6 +40,18 @@ Options:
   --public-url <url>    Override PUBLIC_URL (skips auto cloudflared tunnel)
   --dry-run             Validate config and print system prompt without calling
 `);
+}
+
+async function waitForTunnelReady(publicUrl, timeoutMs = 15000) {
+  const healthUrl = `${publicUrl.replace(/\/$/, '')}/health`;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(healthUrl);
+      if (res.ok) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 1000));
+  }
 }
 
 function startCloudflaredTunnel(port) {
@@ -203,7 +215,8 @@ async function main() {
     },
   });
 
-  console.log(`Bridge live at ${publicUrl}`);
+  console.log(`Bridge live at ${publicUrl} (verifying tunnel reachability...)`);
+  await waitForTunnelReady(publicUrl);
   console.log(`Dialing ${args.to} from ${twilioFrom} (callId=${callId})...`);
 
   const cleanPublic = publicUrl.replace(/\/$/, '');
@@ -218,7 +231,9 @@ async function main() {
   });
 
   callRecord.callSid = call.sid;
+  const initialPaths = saveCallLog(callRecord);
   console.log(`Twilio Call SID: ${call.sid} (press Ctrl+C to hang up immediately)`);
+  console.log(`Live transcript: ${initialPaths.mdPath}`);
 
   const shutdown = async () => {
     if (callRecord.callSid && !callRecord.endedAt) {

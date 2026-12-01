@@ -33,6 +33,20 @@ export function buildSystemPrompt({ goal, context, callerName = 'the caller' }) 
 }
 
 /**
+ * Detect hold-music / background-noise-only transcription fragments so we can
+ * collapse them into clean TV-subtitle-style "(Hold music)" entries.
+ */
+function isHoldMusicOrNoise(text) {
+  const cleaned = String(text || '').trim();
+  if (!cleaned) return true;
+  // Pure noise/music tags like <noise>, [music], [hold music], [silence], ♪, or punctuation only
+  const stripped = cleaned
+    .replace(/[<\[(]\s*(?:noise|music|hold music|background music|singing|instrumental|silence|inaudible|beep|tone|ringing)\s*[>\])]/gi, '')
+    .replace(/[♪♫♬♩\s.,!?…\-–—_~*]+/g, '');
+  return stripped.length === 0;
+}
+
+/**
  * Bridge an active Twilio Media Stream WebSocket to a Gemini Live API session.
  */
 export function attachGeminiBridge({
@@ -42,6 +56,7 @@ export function attachGeminiBridge({
   model,
   voice,
   onHangupRequested,
+  onUpdate,
   onFinished,
 }) {
   let streamSid = null;
@@ -59,16 +74,46 @@ export function attachGeminiBridge({
   let currentSpeaker = null;
   let currentText = '';
 
+  const notifyUpdate = () => {
+    if (onUpdate) {
+      try {
+        onUpdate(callRecord);
+      } catch {}
+    }
+  };
+
   const flushTurn = () => {
     if (currentSpeaker && currentText.trim()) {
-      const entry = {
-        time: new Date().toISOString(),
-        speaker: currentSpeaker,
-        text: currentText.trim(),
-      };
-      callRecord.transcript.push(entry);
-      const label = currentSpeaker === 'ai' ? 'AI' : 'THEM';
-      console.log(`[${label}] ${entry.text}`);
+      const now = new Date().toISOString();
+      const text = currentText.trim();
+      if (currentSpeaker === 'them' && isHoldMusicOrNoise(text)) {
+        const last = callRecord.transcript[callRecord.transcript.length - 1];
+        if (last && last.type === 'hold_music') {
+          last.endedAt = now;
+          last.count = (last.count || 1) + 1;
+        } else {
+          callRecord.transcript.push({
+            time: now,
+            startedAt: now,
+            endedAt: now,
+            speaker: 'system',
+            type: 'hold_music',
+            text: '(Hold music)',
+            count: 1,
+          });
+          console.log('[THEM] (Hold music)');
+        }
+      } else {
+        const entry = {
+          time: now,
+          speaker: currentSpeaker,
+          text,
+        };
+        callRecord.transcript.push(entry);
+        const label = currentSpeaker === 'ai' ? 'AI' : 'THEM';
+        console.log(`[${label}] ${entry.text}`);
+      }
+      notifyUpdate();
     }
     currentSpeaker = null;
     currentText = '';
@@ -281,6 +326,7 @@ export function attachGeminiBridge({
             const digits = fn.args?.digits || '';
             console.log(`[TOOL] send_dtmf("${digits}")`);
             callRecord.events.push({ time: new Date().toISOString(), type: 'dtmf', digits });
+            notifyUpdate();
             if (streamSid && digits) {
               // Clear any queued AI speech, then stream in-band DTMF tones
               sendToTwilio({ event: 'clear', streamSid });

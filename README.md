@@ -10,19 +10,24 @@ Give it a phone number, a goal, and an optional brief — it dials out, navigate
 - **Automatic IVR Navigation:** Synthesizes clean in-band DTMF keypad tones (`0–9`, `*`, `#`, `w` pause) via the `send_dtmf` tool.
 - **Hold Patience & Barge-In:** Stays silent during hold music/announcements and immediately clears outbound audio when interrupted.
 - **Zero-Config Tunneling:** Automatically spins up a free Cloudflare Quick Tunnel (`cloudflared`) per call — or use your own `PUBLIC_URL`.
-- **Automatic Call Logs:** Saves every call as both Markdown (`logs/<timestamp>_<callId>.md`) and JSON (`logs/<timestamp>_<callId>.json`).
-- **Universal MCP Server:** Zero-dependency stdio MCP server (`src/mcp_server.js`) so Claude Code, Cursor, Antigravity, Windsurf, or any MCP client can place calls and inspect logs as native tools.
+- **Live Atomic Call Logs:** Flushes every completed turn and DTMF event atomically (`.tmp` + `rename`) to both Markdown (`logs/<timestamp>_<callId>.md`) and JSON (`logs/<timestamp>_<callId>.json`) in real time, collapsing consecutive hold-music noise into clean `*(Hold music)*` captions.
+- **Universal MCP Server:** Zero-dependency stdio MCP server (`src/mcp_server.js`) so Claude Code, Cursor, Antigravity, Windsurf, or any MCP client can start calls asynchronously (no timeout on long holds) and inspect live or completed transcripts as native tools.
 
-## Architecture
+## Architecture & How the Audio Loop Works
 
-```text
-CLI / MCP Client
-   └─▶ src/call.js
-         ├─▶ cloudflared Quick Tunnel (HTTPS/WSS) ──▶ Twilio TwiML & Media Streams (8kHz μ-law)
-         └─▶ src/server.js + src/gemini_bridge.js
-               ├─▶ src/audio.js (μ-law ↔ PCM resampling + DTMF tone synthesis)
-               └─▶ Gemini Live API WebSocket (24kHz native audio + transcription + tools)
+Your computer acts as a lightweight real-time translator in the middle — **no third-party voice AI platform sits between you and the call**:
+
+```mermaid
+flowchart LR
+    Phone["Destination Phone\n(IVR / Human Rep)"] <-->|"PSTN Voice"| Twilio["Twilio\nMedia Streams\n(8 kHz μ-law)"]
+    Twilio <-->|"HTTPS / WSS\n(Free Quick Tunnel)"| Tunnel["Cloudflare Tunnel\n(cloudflared)"]
+    Tunnel <-->|"Localhost :8787"| Local["Your Computer\n(call.js + server.js)\nμ-law ↔ PCM + DTMF"]
+    Local <-->|"WebSocket\n(16/24 kHz PCM)"| Gemini["Gemini Live API\n(Native Audio + Tools)"]
 ```
+
+1. **Why the Cloudflare tunnel?** Your machine sits behind a home router with no public IP, so Twilio can't connect directly to `127.0.0.1:8787`. `cloudflared` opens a temporary outbound encrypted tunnel (`https://<random>.trycloudflare.com`) for the duration of the call, and closes it the moment you hang up.
+2. **Real-time relay:** Twilio streams the other party's phone audio (`8 kHz μ-law`) through the tunnel to your computer → `src/audio.js` transcodes it to `16 kHz PCM` and sends it to **Gemini Live API** → Gemini responds with `24 kHz PCM` audio (or a `send_dtmf` / `end_call` tool call) → your computer transcodes it back to `8 kHz μ-law` and streams it back to Twilio.
+3. **Least-privilege isolation:** The live voice session only receives the specific `goal` and `context` brief for that call and only has `send_dtmf` and `end_call` tools — it has zero access to your local files, credentials, or other tools.
 
 ## Prerequisites
 
