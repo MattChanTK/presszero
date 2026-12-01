@@ -2,6 +2,10 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-01 Docs backfill for dev-kit
+- Added per-file module docs in `docs/code/` (`audio.md`, `call.md`, `server.md`, `gemini-bridge.md`, `mcp-server.md`) and linked them from `docs/CODE_OVERVIEW.md`.
+- Backfilled `docs/CHANGELOG.md` for 2026-11-30 and recorded in-flight feature branches (`APP-001`, `APP-002`) in `docs/BACKLOG.md`.
+
 ## 2026-12-01 dev-kit v1.0.0
 - Kit upgraded v0.7.5 -> v1.0.0. AGENTS.md stays the one rules file; CLAUDE.md links to it; `.gemini/settings.json` points Gemini CLI at it.
 - Removed GEMINI.md link: Antigravity loads AGENTS.md and GEMINI.md both, so the rules were loaded twice.
@@ -12,3 +16,12 @@ Newest first. Each entry: date, what was built, decisions, lessons, commit hashe
 - `KIT_CHECKS` runs `node src/test_audio.js` (no npm install needed: audio.js has no deps). `KIT_REQUIRED_CHECKS=tests`.
 - Decision: app secrets stay in `.env` (README setup unchanged). Kit secret scan and worktree copy only know `.env.local`; follow-up in dev-kit.
 - Earlier history (before the kit): see git log up to fe1029f.
+
+## 2026-11-30 Live logs, tunnel resilience, and async MCP (PR #1)
+- Added atomic live call logs (`saveCallLog`), hold-music caption collapsing, and `set_speaker_name` tool (`Them (Name)`). (`e57c838`, `1ba168d`, merged in `fe1029f`)
+- Added Named Cloudflare Tunnel (`CLOUDFLARE_TUNNEL_TOKEN`), `localhost.run` SSH fallback, `/health` readiness check, and Twilio status polling backup to eliminate Cloudflare 502s. (`ab4d898`, `47b5d76`)
+- Updated `place_phone_call` MCP tool to return immediately by default (`wait=false`) with `callId` and live log path so long holds do not hit MCP timeouts.
+
+## 2026-11-30 Initial PressZero release
+- Built Twilio Media Streams <-> Gemini Live API bridge (`src/audio.js`, `src/server.js`, `src/gemini_bridge.js`, `src/call.js`), zero-dep stdio MCP server (`src/mcp_server.js`), session resumption (`contextWindowCompression` + `sessionResumption`), and 30-minute default timeout. (`0e74bb9`, renamed to PressZero in `333f6b7`)
+- Decision: kept single-file pure-JS μ-law/PCM resampler and zero-dep MCP server for easy self-hosting.
