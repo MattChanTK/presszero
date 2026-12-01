@@ -42,16 +42,21 @@ Options:
 `);
 }
 
-async function waitForTunnelReady(publicUrl, timeoutMs = 15000) {
+async function waitForTunnelReady(publicUrl, timeoutMs = 25000) {
   const healthUrl = `${publicUrl.replace(/\/$/, '')}/health`;
   const deadline = Date.now() + timeoutMs;
+  let lastErr = 'no response';
   while (Date.now() < deadline) {
     try {
       const res = await fetch(healthUrl);
       if (res.ok) return;
-    } catch {}
+      lastErr = `HTTP ${res.status}`;
+    } catch (err) {
+      lastErr = err.message;
+    }
     await new Promise((r) => setTimeout(r, 1000));
   }
+  throw new Error(`Tunnel ${healthUrl} did not become healthy within ${timeoutMs / 1000}s (last error: ${lastErr})`);
 }
 
 function startCloudflaredTunnel(port) {
@@ -173,35 +178,10 @@ async function main() {
   };
   callsMap.set(callId, callRecord);
 
-  // Start local bridge first, then tunnel (if needed)
-  let bridge;
-  if (!publicUrl) {
-    console.log(`Starting local server on port ${port} + Cloudflare Quick Tunnel...`);
-    bridge = await startBridgeServer({
-      port,
-      publicUrl: '', // updated once tunnel starts
-      geminiApiKey,
-      model,
-      voice,
-      twilioClient,
-      callsMap,
-      onCallDone: (record, paths) => {
-        if (!doneFired) {
-          doneFired = true;
-          resolveDone({ record, paths });
-        }
-      },
-    });
-    const tunnel = await startCloudflaredTunnel(port);
-    publicUrl = tunnel.url;
-    tunnelProc = tunnel.proc;
-    // Restarting isn't needed if we pass a mutable ref — instead let's restart cleanly with publicUrl
-    await bridge.close();
-  }
-
-  bridge = await startBridgeServer({
+  // Start local bridge ONCE (never close/restart while cloudflared is attached)
+  const bridge = await startBridgeServer({
     port,
-    publicUrl,
+    getPublicUrl: () => publicUrl,
     geminiApiKey,
     model,
     voice,
@@ -215,9 +195,22 @@ async function main() {
     },
   });
 
+  if (!publicUrl) {
+    console.log(`Starting local server on port ${port} + Cloudflare Quick Tunnel...`);
+    const tunnel = await startCloudflaredTunnel(port);
+    publicUrl = tunnel.url;
+    tunnelProc = tunnel.proc;
+  }
+
   console.log(`Bridge live at ${publicUrl} (verifying tunnel reachability...)`);
-  await waitForTunnelReady(publicUrl);
-  console.log(`Dialing ${args.to} from ${twilioFrom} (callId=${callId})...`);
+  try {
+    await waitForTunnelReady(publicUrl);
+  } catch (err) {
+    if (tunnelProc) tunnelProc.kill();
+    await bridge.close();
+    throw err;
+  }
+  console.log(`Tunnel healthy! Dialing ${args.to} from ${twilioFrom} (callId=${callId})...`);
 
   const cleanPublic = publicUrl.replace(/\/$/, '');
   const call = await twilioClient.calls.create({
@@ -234,6 +227,24 @@ async function main() {
   const initialPaths = saveCallLog(callRecord);
   console.log(`Twilio Call SID: ${call.sid} (press Ctrl+C to hang up immediately)`);
   console.log(`Live transcript: ${initialPaths.mdPath}`);
+
+  // Safety net: poll Twilio every 20s in case a webhook failed so call.js never hangs forever
+  const statusPoll = setInterval(async () => {
+    if (doneFired || !callRecord.callSid) return;
+    try {
+      const latest = await twilioClient.calls(callRecord.callSid).fetch();
+      if (['completed', 'busy', 'no-answer', 'failed', 'canceled'].includes(latest.status)) {
+        callRecord.twilioStatus = latest.status;
+        if (!callRecord.endedAt) callRecord.endedAt = new Date().toISOString();
+        const paths = saveCallLog(callRecord);
+        if (!doneFired) {
+          doneFired = true;
+          resolveDone({ record: callRecord, paths });
+        }
+      }
+    } catch {}
+  }, 20000);
+  statusPoll.unref();
 
   const shutdown = async () => {
     if (callRecord.callSid && !callRecord.endedAt) {

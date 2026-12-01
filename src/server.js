@@ -103,6 +103,7 @@ function xmlEscape(str) {
 export function startBridgeServer({
   port = 8787,
   publicUrl,
+  getPublicUrl,
   geminiApiKey,
   model = 'gemini-2.5-flash-native-audio-latest',
   voice = 'Kore',
@@ -111,7 +112,8 @@ export function startBridgeServer({
   onCallDone,
 }) {
   const getWsBaseUrl = () => {
-    const clean = (publicUrl || '').replace(/\/$/, '');
+    const raw = typeof getPublicUrl === 'function' ? getPublicUrl() : publicUrl;
+    const clean = (raw || '').replace(/\/$/, '');
     return clean.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
   };
 
