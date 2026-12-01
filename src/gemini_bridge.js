@@ -24,6 +24,7 @@ export function buildSystemPrompt({ goal, context, callerName = 'the caller' }) 
     '- Wait for the other party to speak first when the call connects (do not talk over greetings or automated menus).',
     '- If you reach an automated phone tree (IVR), listen for the right option and call the `send_dtmf` tool with the exact digits (or speak clearly if it asks for voice input).',
     '- If placed on hold or listening to hold music, stay completely silent and wait patiently until a human answers.',
+    '- Whenever a human representative introduces themselves or you are transferred to a new person, call `set_speaker_name` with their name (e.g. "David", "Nate (Umbrella)") so the transcript labels speakers clearly.',
     '- When a human answers, briefly state who you are calling for and your exact question.',
     '- ONLY share personal details that the rep explicitly asks for. Never volunteer extra info.',
     '- NEVER share Social Security Numbers, bank/credit card numbers, or authorize binding/purchasing any policy or service.',
@@ -73,6 +74,7 @@ export function attachGeminiBridge({
   // Track streaming transcript buffers per turn
   let currentSpeaker = null;
   let currentText = '';
+  let currentOtherSpeakerName = null;
 
   const notifyUpdate = () => {
     if (onUpdate) {
@@ -107,10 +109,16 @@ export function attachGeminiBridge({
         const entry = {
           time: now,
           speaker: currentSpeaker,
+          ...(currentSpeaker === 'them' && currentOtherSpeakerName ? { speakerName: currentOtherSpeakerName } : {}),
           text,
         };
         callRecord.transcript.push(entry);
-        const label = currentSpeaker === 'ai' ? 'AI' : 'THEM';
+        const label =
+          currentSpeaker === 'ai'
+            ? 'AI'
+            : currentOtherSpeakerName
+              ? `THEM (${currentOtherSpeakerName})`
+              : 'THEM';
         console.log(`[${label}] ${entry.text}`);
       }
       notifyUpdate();
@@ -208,6 +216,21 @@ export function attachGeminiBridge({
                       },
                     },
                     required: ['digits'],
+                  },
+                },
+                {
+                  name: 'set_speaker_name',
+                  description:
+                    'Label the current person speaking on the other end of the line (e.g. "David", "Tony (Auto)", "Nate (Umbrella)", "IVR") whenever someone introduces themselves or a transfer connects.',
+                  parameters: {
+                    type: 'OBJECT',
+                    properties: {
+                      name: {
+                        type: 'STRING',
+                        description: 'Name or role of the other speaker (e.g. "David" or "Nate (Umbrella)").',
+                      },
+                    },
+                    required: ['name'],
                   },
                 },
                 {
@@ -339,6 +362,24 @@ export function attachGeminiBridge({
               id: fn.id,
               name: fn.name,
               response: { result: `Sent DTMF digits: ${digits}` },
+            });
+          } else if (fn.name === 'set_speaker_name') {
+            const name = String(fn.args?.name || '').trim();
+            if (name) {
+              currentOtherSpeakerName = name;
+              console.log(`[TOOL] set_speaker_name("${name}")`);
+              callRecord.events.push({ time: new Date().toISOString(), type: 'speaker_name', name });
+              // Backfill the immediately preceding unlabeled "them" turn (typically their intro)
+              const prev = callRecord.transcript[callRecord.transcript.length - 1];
+              if (prev && prev.speaker === 'them' && !prev.speakerName) {
+                prev.speakerName = name;
+              }
+              notifyUpdate();
+            }
+            responses.push({
+              id: fn.id,
+              name: fn.name,
+              response: { result: `Speaker labeled as: ${name || 'unknown'}` },
             });
           } else if (fn.name === 'end_call') {
             const reason = fn.args?.reason || 'completed';

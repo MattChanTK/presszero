@@ -71,7 +71,12 @@ export function saveCallLog(callRecord) {
         const range = startT && endT && startT !== endT ? `${startT}–${endT}` : startT;
         lines.push(`- *(Hold music${range ? ` — ${range}` : ''})*`);
       } else {
-        const who = turn.speaker === 'ai' ? '**AI**' : '**Them**';
+        const who =
+          turn.speaker === 'ai'
+            ? '**AI**'
+            : turn.speakerName
+              ? `**Them (${turn.speakerName})**`
+              : '**Them**';
         lines.push(`- ${who}: ${turn.text}`);
       }
     }
