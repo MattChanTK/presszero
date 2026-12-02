@@ -2,6 +2,10 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 Fix EPIPE in detached MCP calls
+- Updated `startCallDetached` in `src/mcp_server.js` to redirect detached `call.js` stdout/stderr to `logs/launcher-<timestamp>-<pid>.out` and poll that file instead of destroying `stdout`/`stderr` pipes (which previously caused `EPIPE` crashes on the child's next `console.log`).
+- Added `PRESSZERO_CALL_SCRIPT` override and a regression test in `src/test_mcp_server.js` verifying a detached call survives and keeps logging after the tool returns and the MCP server closes; updated `docs/code/mcp-server.md`.
+
 ## 2026-12-02 Switch default model to gemini-3.8-live
 - Switched default Gemini Live model from `gemini-2.5-flash-native-audio-latest` to stable GA `gemini-3.8-live` in `src/call.js`, `src/server.js`, `.env.example`, and `README.md` after a Gemini-only smoke test (`gemini-3.8-live`: `434ms` setup, 4 turns, `audio/pcm;rate=24000`, `end_call` invoked, zero `1007`).
 - Added `buildThinkingConfig(model, thinkingBudget, thinkingLevel)` in `src/gemini_bridge.js` so `gemini-3*` models omit `thinkingBudget` (optionally accepting `GEMINI_THINKING_LEVEL`) while `gemini-2.5*` models keep `thinkingBudget`; added unit tests in `src/test_gemini_bridge.js`.

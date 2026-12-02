@@ -15,7 +15,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_DIR = path.resolve(__dirname, '..');
 const LOGS_DIR = process.env.PRESSZERO_LOGS_DIR || path.join(PROJECT_DIR, 'logs');
-const CALL_SCRIPT = path.join(PROJECT_DIR, 'src', 'call.js');
+const CALL_SCRIPT = process.env.PRESSZERO_CALL_SCRIPT || path.join(PROJECT_DIR, 'src', 'call.js');
 
 const SERVER_INFO = {
   name: 'presszero',
@@ -152,46 +152,58 @@ function runCallCli(args) {
   });
 }
 
+// The call process outlives this request (and possibly this MCP server), so its
+// stdout/stderr go to a file, never to pipes we own: once a pipe's reader closes,
+// the child's next console.log fails with EPIPE and kills the live call.
 function startCallDetached(args) {
   return new Promise((resolve) => {
     const { cliArgs, env } = buildCliArgsAndEnv(args);
+    fs.mkdirSync(LOGS_DIR, { recursive: true });
+    const launcherOutputPath = path.join(
+      LOGS_DIR,
+      `launcher-${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}.out`,
+    );
+    const launcherOutputFd = fs.openSync(launcherOutputPath, 'a');
     const proc = spawn(process.execPath, cliArgs, {
       cwd: PROJECT_DIR,
       env,
       detached: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', launcherOutputFd, launcherOutputFd],
     });
+    fs.closeSync(launcherOutputFd);
 
-    let stdout = '';
-    let stderr = '';
+    const readLauncherOutput = () => {
+      try {
+        return fs.readFileSync(launcherOutputPath, 'utf8');
+      } catch {
+        return '';
+      }
+    };
+
     let settled = false;
-
     const finish = (result) => {
       if (settled) return;
       settled = true;
+      clearInterval(readinessPoller);
       clearTimeout(timer);
-      proc.stdout.removeAllListeners('data');
-      proc.stderr.removeAllListeners('data');
-      proc.stdout.destroy();
-      proc.stderr.destroy();
       proc.unref();
-      resolve(result);
+      resolve({ launcherOutputPath, ...result });
     };
 
     const timer = setTimeout(() => {
       finish({
         started: true,
         pid: proc.pid,
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
+        stdout: readLauncherOutput().trim(),
         note: 'Call process launched; still initializing tunnel/Twilio. Check list_call_logs shortly.',
       });
     }, 30000);
 
-    const checkReady = () => {
-      const callIdMatch = stdout.match(/callId=([a-f0-9]+)/i);
-      const sidMatch = stdout.match(/Twilio Call SID:\s*(CA[a-f0-9]+)/i);
-      const logMatch = stdout.match(/Live transcript:\s*(.+\.md)/);
+    const readinessPoller = setInterval(() => {
+      const output = readLauncherOutput();
+      const callIdMatch = output.match(/callId=([a-f0-9]+)/i);
+      const sidMatch = output.match(/Twilio Call SID:\s*(CA[a-f0-9]+)/i);
+      const logMatch = output.match(/Live transcript:\s*(.+\.md)/);
       if (sidMatch && logMatch) {
         finish({
           started: true,
@@ -199,31 +211,16 @@ function startCallDetached(args) {
           callId: callIdMatch ? callIdMatch[1] : null,
           callSid: sidMatch[1],
           mdPath: logMatch[1].trim(),
-          stdout: stdout.trim(),
+          stdout: output.trim(),
         });
       }
-    };
+    }, 250);
 
-    proc.stdout.on('data', (d) => {
-      stdout += d.toString();
-      checkReady();
-    });
-    proc.stderr.on('data', (d) => {
-      stderr += d.toString();
-    });
-    proc.on('close', (code) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        resolve({ started: false, code, stdout: stdout.trim(), stderr: stderr.trim() });
-      }
+    proc.on('exit', (code) => {
+      finish({ started: false, code, stdout: readLauncherOutput().trim(), stderr: '' });
     });
     proc.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        resolve({ started: false, code: 1, stdout: stdout.trim(), stderr: `${stderr}\n${err.message}`.trim() });
-      }
+      finish({ started: false, code: 1, stdout: readLauncherOutput().trim(), stderr: err.message });
     });
   });
 }
@@ -329,6 +326,7 @@ async function handleToolCall(name, args = {}) {
               callSid: started.callSid || null,
               pid: started.pid,
               mdPath: started.mdPath || null,
+              launcherOutputPath: started.launcherOutputPath,
               note:
                 started.note ||
                 'Call is live in the background. Use `read_call_log` with `call_id` (or `list_call_logs`) at any time to check live progress and final results.',
