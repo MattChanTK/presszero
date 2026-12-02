@@ -408,16 +408,16 @@ for (const sample of [
   twilioWs.emit('close');
 }
 
-// 9. Deaf-session watchdog: ignores silence, triggers fresh reconnect on sustained loud audio with no serverContent
+// 9. Continuous loud audio is not a freeze. A finished caller turn with no model activity gets one hidden probe. ack clears it.
 {
   const twilioWs = new MockWebSocket('wss://twilio.test/stream');
   twilioWs.readyState = WebSocket.OPEN;
 
   const sockets = [];
   const callRecord = {
-    callId: 'deaf1',
-    callSid: 'CA_DEAF',
-    goal: 'Test deaf watchdog',
+    callId: 'probe1',
+    callSid: 'CA_PROBE',
+    goal: 'Test probe',
     context: '',
     callerName: 'Alex',
     transcript: [],
@@ -430,8 +430,12 @@ for (const sample of [
     apiKey: 'test-key',
     model: DEFAULT_GEMINI_LIVE_MODEL,
     voice: 'Charon',
-    speakFirstDelayMs: 5000,
-    deafWatchdogMs: 50,
+    speakFirstDelayMs: 60000,
+    probeAfterMs: 40,
+    probeAckMs: 400,
+    probeMinGapMs: 0,
+    callerEndQuietMs: 30,
+    modelBusyWindowMs: 10,
     speechRmsThreshold: 350,
     createWebSocket: (url) => {
       const ws = new MockWebSocket(url);
@@ -441,24 +445,43 @@ for (const sample of [
   });
 
   session.attachTwilio(twilioWs);
-  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_DEAF', callSid: 'CA_DEAF' } });
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_PROBE', callSid: 'CA_PROBE' } });
   const ws1 = sockets[0];
   ws1.open();
   ws1.receive({ setupComplete: {} });
 
-  // Send silent frame -> must NOT trigger watchdog
   const silentB64 = Buffer.alloc(160, linearToMulawSample(0)).toString('base64');
-  twilioWs.receive({ event: 'media', media: { payload: silentB64 } });
-  await new Promise((r) => setTimeout(r, 80));
-  assert.equal(sockets.length, 1);
-
-  // Send loud speech frame -> triggers watchdog after ~50ms with zero serverContent
   const loudB64 = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
-  twilioWs.receive({ event: 'media', media: { payload: loudB64 } });
-  await new Promise((r) => setTimeout(r, 110));
+  twilioWs.receive({ event: 'media', media: { payload: silentB64 } });
+  const loudUntil = Date.now() + 80;
+  while (Date.now() < loudUntil) {
+    twilioWs.receive({ event: 'media', media: { payload: loudB64 } });
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(sockets.length, 1, 'Loud audio with no quiet gap must not reconnect');
+  assert.equal(
+    ws1.sent.filter((m) => m.clientContent).length,
+    0,
+    'Loud audio must not send a probe'
+  );
 
-  assert.equal(sockets.length, 2, 'Expected deaf watchdog to open fresh socket');
-  assert.ok(callRecord.events.some((e) => e.type === 'gemini_deaf_watchdog'));
+  await new Promise((r) => setTimeout(r, 100));
+  const probes = ws1.sent.filter((m) => m.clientContent);
+  assert.equal(probes.length, 1, 'Finished caller turn sends one hidden probe');
+  assert.equal(probes[0].clientContent.turnComplete, true);
+  assert.match(probes[0].clientContent.turns[0].parts[0].text, /Call the `ack` tool now/);
+  assert.equal(sockets.length, 1);
+  assert.ok(callRecord.events.some((e) => e.type === 'probe_sent' && e.kind === 'reply_owed'));
+
+  ws1.receive({
+    toolCall: { functionCalls: [{ id: 'ack1', name: 'ack', args: {} }] },
+  });
+  const ackResp = ws1.sent.find((m) => m.toolResponse);
+  assert.equal(ackResp.toolResponse.functionResponses[0].name, 'ack');
+  assert.equal(ackResp.toolResponse.functionResponses[0].scheduling, 'SILENT');
+  assert.equal(sockets.length, 1, 'ack is model activity and must not reconnect');
+  assert.ok(callRecord.events.some((e) => e.type === 'model_activity' && e.tool === 'ack' && e.during === 'probing'));
+  assert.equal(callRecord.transcript.some((t) => /liveness check/.test(t.text)), false);
 
   twilioWs.emit('close');
 }
@@ -770,7 +793,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.ok(!callRecord.events.some((e) => e.type === 'farewell_hangup_scheduled'));
 }
 
-// 13. Deaf watchdog flushes a partial turn into the fresh prompt, and a farewell partial hangs up instead
+// 13. Probe timeout flushes a partial turn into the fresh prompt, and a farewell partial hangs up instead
 {
   const twilioWs = new MockWebSocket('wss://twilio.test/stream');
   twilioWs.readyState = WebSocket.OPEN;
@@ -792,8 +815,12 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     apiKey: 'test-key',
     model: DEFAULT_GEMINI_LIVE_MODEL,
     voice: 'Charon',
-    speakFirstDelayMs: 5000,
-    deafWatchdogMs: 50,
+    speakFirstDelayMs: 60000,
+    probeAfterMs: 30,
+    probeAckMs: 30,
+    probeMinGapMs: 0,
+    callerEndQuietMs: 20,
+    modelBusyWindowMs: 10,
     speechRmsThreshold: 350,
     createWebSocket: (url) => {
       const ws = new MockWebSocket(url);
@@ -808,12 +835,11 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   ws1.open();
   ws1.receive({ setupComplete: {} });
   ws1.receive({ serverContent: { outputTranscription: { text: 'Still working on the quote' } } });
-  // Server content and the loud frame must not share a millisecond, or the watchdog treats the speech as already answered.
   await new Promise((r) => setTimeout(r, 15));
 
   const loudB64 = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
   twilioWs.receive({ event: 'media', media: { payload: loudB64 } });
-  await new Promise((r) => setTimeout(r, 120));
+  await new Promise((r) => setTimeout(r, 160));
 
   assert.equal(sockets.length, 2);
   assert.equal(callRecord.transcript.length, 1);
@@ -859,8 +885,12 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     apiKey: 'test-key',
     model: DEFAULT_GEMINI_LIVE_MODEL,
     voice: 'Charon',
-    speakFirstDelayMs: 5000,
-    deafWatchdogMs: 50,
+    speakFirstDelayMs: 60000,
+    probeAfterMs: 30,
+    probeAckMs: 30,
+    probeMinGapMs: 0,
+    callerEndQuietMs: 20,
+    modelBusyWindowMs: 10,
     speechRmsThreshold: 350,
     goodbyeHangupDelayMs: 0,
     onHangupRequested: () => {
@@ -882,13 +912,13 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
 
   const loudB64 = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
   twilioWs.receive({ event: 'media', media: { payload: loudB64 } });
-  await new Promise((r) => setTimeout(r, 120));
+  await new Promise((r) => setTimeout(r, 160));
 
-  assert.equal(sockets.length, 1, 'Farewell on deaf watchdog must not open a fresh session');
+  assert.equal(sockets.length, 1, 'Farewell on probe timeout must not open a fresh session');
   assert.equal(callRecord.transcript.length, 1);
   assert.equal(callRecord.transcript[0].text, FAREWELL);
   assert.equal(hangups, 1);
-  assert.ok(callRecord.events.some((e) => e.type === 'gemini_deaf_watchdog'));
+  assert.ok(callRecord.events.some((e) => e.type === 'probe_timeout'));
   assert.ok(callRecord.events.some((e) => e.type === 'farewell_hangup_scheduled'));
 
   ws1.receive({
@@ -959,7 +989,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.equal(lastClose.code, 1011);
 }
 
-// 15. Deaf watchdog hangs up Twilio once reconnects are exhausted
+// 15. Probe timeouts hang up Twilio once the reconnect cap is exhausted
 {
   const twilioWs = new MockWebSocket('wss://twilio.test/stream');
   twilioWs.readyState = WebSocket.OPEN;
@@ -984,7 +1014,11 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     model: DEFAULT_GEMINI_LIVE_MODEL,
     voice: 'Charon',
     speakFirstDelayMs: 60000,
-    deafWatchdogMs: 40,
+    probeAfterMs: 25,
+    probeAckMs: 25,
+    probeMinGapMs: 0,
+    callerEndQuietMs: 15,
+    modelBusyWindowMs: 5,
     speechRmsThreshold: 350,
     onHangupRequested: () => {
       hangups++;
@@ -1006,11 +1040,11 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     const ws = sockets[i];
     ws.open();
     ws.receive({ setupComplete: {} });
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 10));
     twilioWs.receive({ event: 'media', media: { payload: loudB64 } });
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 140));
     if (i < 8) {
-      assert.equal(sockets.length, i + 2, `Expected a fresh socket after deaf watchdog ${i + 1}`);
+      assert.equal(sockets.length, i + 2, `Expected a fresh socket after probe timeout ${i + 1}`);
       assert.equal(hangups, 0);
     }
   }
@@ -1020,7 +1054,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.equal(finished, 1);
   assert.equal(callRecord.endReason, 'gemini_unrecoverable');
   assert.equal(callRecord.events.filter((e) => e.type === 'bridge_hangup').length, 1);
-  assert.equal(callRecord.events.filter((e) => e.type === 'gemini_deaf_watchdog').length, 9);
+  assert.equal(callRecord.events.filter((e) => e.type === 'probe_timeout').length, 9);
 }
 
 // 16. Apology only when the drop is noticeable: cut-off turn, or bot-audio gap over the threshold

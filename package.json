@@ -12,7 +12,8 @@
     "mcp": "node src/mcp_server.js",
     "test-audio": "node src/test_audio.js",
     "test-mcp": "node src/test_mcp_server.js",
-    "test-gemini": "node src/test_gemini_bridge.js"
+    "test-gemini": "node src/test_gemini_bridge.js",
+    "test-liveness": "node src/test_liveness.js"
   },
   "dependencies": {
     "dotenv": "^16.4.7",
