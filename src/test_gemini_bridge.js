@@ -257,7 +257,7 @@ for (const sample of [
   assert.equal(computePcm16Rms(loud), 4000);
 }
 
-// 7. 1007 close -> logs gemini_ws_close, discards resumptionHandle, opens fresh transcript-seeded session, no speakFirst
+// 7. 1007 close -> logs gemini_ws_close, discards resumptionHandle, opens fresh transcript-seeded session, continuation prompt (not speak-first)
 {
   const twilioWs = new MockWebSocket('wss://twilio.test/stream');
   twilioWs.readyState = WebSocket.OPEN;
@@ -313,9 +313,19 @@ for (const sample of [
   assert.match(sysText, /## Conversation So Far/);
   assert.match(sysText, /- Them: Pizza please/);
 
-  ws2.receive({ setupComplete: {} });
-  // Must NOT re-send speakFirst clientContent on reconnect
+  const greet = ws1.sent.filter((m) => m.clientContent);
+  assert.equal(greet.length, 1);
+  assert.match(greet[0].clientContent.turns[0].parts[0].text, /Greet the person/);
+
   assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0);
+  ws2.receive({ setupComplete: {} });
+  // Continuation prompt, not a second greeting.
+  const wake = ws2.sent.filter((m) => m.clientContent);
+  assert.equal(wake.length, 1);
+  assert.equal(wake[0].clientContent.turnComplete, true);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /reconnected/i);
+  assert.doesNotMatch(wake[0].clientContent.turns[0].parts[0].text, /Greet the person/);
+  assert.match(sysText, /Do not wait for the other party to speak first/);
 
   twilioWs.emit('close');
 }
@@ -500,6 +510,315 @@ for (const sample of [
   ws1.receive({ serverContent: { outputTranscription: { text: 'Talk later!' }, turnComplete: true } });
   await new Promise((r) => setTimeout(r, 70));
   assert.equal(hangups, 1, 'Expected farewell fallback to hang up after silence');
+
+  twilioWs.emit('close');
+}
+
+const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
+
+// 11. 1007 with a partial AI turn: flush before resume context, ignore a later turnComplete, wake the fresh session
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+
+  const sockets = [];
+  const callRecord = {
+    callId: 'partial1007',
+    callSid: 'CA_PART',
+    goal: 'Get a quote',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+
+  const session = createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 5000,
+    deafWatchdogMs: 0,
+    createWebSocket: (url) => {
+      const ws = new MockWebSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  session.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_PART', callSid: 'CA_PART' } });
+  const ws1 = sockets[0];
+  ws1.open();
+  ws1.receive({ setupComplete: {} });
+  ws1.receive({ serverContent: { outputTranscription: { text: 'The premium is fifty' } } });
+  assert.equal(callRecord.transcript.length, 0);
+
+  ws1.close(1007, Buffer.from('CONTENT_TYPE_AUDIO'));
+  assert.equal(callRecord.transcript.length, 1);
+  assert.equal(callRecord.transcript[0].text, 'The premium is fifty');
+  assert.equal(callRecord.transcript[0].speaker, 'ai');
+
+  // Same text arriving with turnComplete after the drop must not duplicate the turn.
+  ws1.receive({
+    serverContent: { outputTranscription: { text: 'The premium is fifty' }, turnComplete: true },
+  });
+  assert.equal(callRecord.transcript.length, 1);
+
+  assert.equal(sockets.length, 2);
+  const ws2 = sockets[1];
+  ws2.open();
+  const sysText = ws2.sent[0].setup.systemInstruction.parts[0].text;
+  assert.match(sysText, /AI: The premium is fifty/);
+  assert.match(sysText, /Do not wait for the other party to speak first/);
+
+  const frameB64 = Buffer.alloc(160, linearToMulawSample(100)).toString('base64');
+  twilioWs.receive({ event: 'media', media: { payload: frameB64 } });
+  assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0);
+  ws2.receive({ setupComplete: {} });
+  const kinds = ws2.sent.map((m) =>
+    m.realtimeInput?.audio ? 'audio' : m.clientContent ? 'wake' : m.setup ? 'setup' : 'other'
+  );
+  assert.deepEqual(kinds, ['setup', 'audio', 'wake']);
+  assert.match(ws2.sent.find((m) => m.clientContent).clientContent.turns[0].parts[0].text, /reconnected/i);
+
+  twilioWs.emit('close');
+}
+
+// 12. Partial farewell on drop hangs up and does not reconnect. Already-closed call does not schedule hangup.
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+
+  const sockets = [];
+  let hangups = 0;
+  const callRecord = {
+    callId: 'bye-partial',
+    callSid: 'CA_BYE_PART',
+    goal: 'End politely',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 5000,
+    deafWatchdogMs: 0,
+    goodbyeHangupDelayMs: 40,
+    onHangupRequested: () => {
+      hangups++;
+    },
+    createWebSocket: (url) => {
+      const ws = new MockWebSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_BYE_PART', callSid: 'CA_BYE_PART' } });
+  const ws1 = sockets[0];
+  ws1.open();
+  ws1.receive({ setupComplete: {} });
+  ws1.receive({ serverContent: { outputTranscription: { text: FAREWELL } } });
+  ws1.close(1007, Buffer.from('CONTENT_TYPE_AUDIO'));
+
+  assert.equal(sockets.length, 1, 'Farewell partial must not open a fresh session');
+  assert.equal(callRecord.transcript.length, 1);
+  assert.equal(callRecord.transcript[0].text, FAREWELL);
+  assert.equal(callRecord.endReason, 'ai_goodbye');
+  const closeEv = callRecord.events.find((e) => e.type === 'gemini_ws_close');
+  assert.equal(closeEv.recovery, 'none');
+  assert.ok(callRecord.events.some((e) => e.type === 'farewell_hangup_scheduled'));
+  assert.equal(hangups, 0);
+
+  ws1.receive({
+    serverContent: { outputTranscription: { text: FAREWELL }, turnComplete: true },
+  });
+  assert.equal(callRecord.transcript.length, 1);
+
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(hangups, 1, 'Farewell on drop must hang up');
+
+  twilioWs.emit('close');
+}
+
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+
+  const sockets = [];
+  let hangups = 0;
+  const callRecord = {
+    callId: 'bye-closed',
+    callSid: 'CA_BYE_CLOSED',
+    goal: 'End politely',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 5000,
+    deafWatchdogMs: 0,
+    goodbyeHangupDelayMs: 0,
+    onHangupRequested: () => {
+      hangups++;
+    },
+    createWebSocket: (url) => {
+      const ws = new MockWebSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_BYE_CLOSED', callSid: 'CA_BYE_CLOSED' } });
+  const ws1 = sockets[0];
+  ws1.open();
+  ws1.receive({ setupComplete: {} });
+  ws1.receive({ serverContent: { outputTranscription: { text: FAREWELL } } });
+  twilioWs.emit('close');
+
+  assert.equal(hangups, 0, 'Closed call must not schedule a farewell hangup');
+  assert.equal(callRecord.transcript.length, 1);
+  assert.equal(callRecord.transcript[0].text, FAREWELL);
+  assert.ok(!callRecord.events.some((e) => e.type === 'farewell_hangup_scheduled'));
+}
+
+// 13. Deaf watchdog flushes a partial turn into the fresh prompt, and a farewell partial hangs up instead
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+
+  const sockets = [];
+  const callRecord = {
+    callId: 'deaf-partial',
+    callSid: 'CA_DEAF_PART',
+    goal: 'Get a quote',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+
+  const session = createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 5000,
+    deafWatchdogMs: 50,
+    speechRmsThreshold: 350,
+    createWebSocket: (url) => {
+      const ws = new MockWebSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  session.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_DEAF_PART', callSid: 'CA_DEAF_PART' } });
+  const ws1 = sockets[0];
+  ws1.open();
+  ws1.receive({ setupComplete: {} });
+  ws1.receive({ serverContent: { outputTranscription: { text: 'Still working on the quote' } } });
+  // Server content and the loud frame must not share a millisecond, or the watchdog treats the speech as already answered.
+  await new Promise((r) => setTimeout(r, 15));
+
+  const loudB64 = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  twilioWs.receive({ event: 'media', media: { payload: loudB64 } });
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal(sockets.length, 2);
+  assert.equal(callRecord.transcript.length, 1);
+  assert.equal(callRecord.transcript[0].text, 'Still working on the quote');
+  const ws2 = sockets[1];
+  ws2.open();
+  assert.match(ws2.sent[0].setup.systemInstruction.parts[0].text, /AI: Still working on the quote/);
+  ws2.receive({ setupComplete: {} });
+  const wake = ws2.sent.filter((m) => m.clientContent);
+  assert.equal(wake.length, 1);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /reconnected/i);
+
+  ws1.receive({
+    serverContent: { outputTranscription: { text: 'Still working on the quote' }, turnComplete: true },
+  });
+  assert.equal(callRecord.transcript.length, 1);
+
+  twilioWs.emit('close');
+}
+
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+
+  const sockets = [];
+  let hangups = 0;
+  const callRecord = {
+    callId: 'deaf-bye',
+    callSid: 'CA_DEAF_BYE',
+    goal: 'End politely',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 5000,
+    deafWatchdogMs: 50,
+    speechRmsThreshold: 350,
+    goodbyeHangupDelayMs: 0,
+    onHangupRequested: () => {
+      hangups++;
+    },
+    createWebSocket: (url) => {
+      const ws = new MockWebSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_DEAF_BYE', callSid: 'CA_DEAF_BYE' } });
+  const ws1 = sockets[0];
+  ws1.open();
+  ws1.receive({ setupComplete: {} });
+  ws1.receive({ serverContent: { outputTranscription: { text: FAREWELL } } });
+  await new Promise((r) => setTimeout(r, 15));
+
+  const loudB64 = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  twilioWs.receive({ event: 'media', media: { payload: loudB64 } });
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal(sockets.length, 1, 'Farewell on deaf watchdog must not open a fresh session');
+  assert.equal(callRecord.transcript.length, 1);
+  assert.equal(callRecord.transcript[0].text, FAREWELL);
+  assert.equal(hangups, 1);
+  assert.ok(callRecord.events.some((e) => e.type === 'gemini_deaf_watchdog'));
+  assert.ok(callRecord.events.some((e) => e.type === 'farewell_hangup_scheduled'));
+
+  ws1.receive({
+    serverContent: { outputTranscription: { text: FAREWELL }, turnComplete: true },
+  });
+  assert.equal(callRecord.transcript.length, 1);
 
   twilioWs.emit('close');
 }

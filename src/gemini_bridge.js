@@ -73,7 +73,7 @@ export function buildSystemPrompt({ goal, context, callerName = 'the caller', re
     `- If the rep asks for information you do not have or asks to bind/pay, politely say you will confirm with ${callerName} and follow up later.`,
     '- Once you have all the requested numbers/answers (or hit a dead end), thank the rep politely, say goodbye, and IMMEDIATELY call the `end_call` tool with a clear summary of everything learned.',
     resumeTranscript
-      ? `\n## Conversation So Far (Reconnected — continue naturally, do NOT re-introduce yourself)\n${resumeTranscript}`
+      ? `\n## Conversation So Far (Reconnected — continue naturally, do NOT re-introduce yourself)\nThe line is already up. Continue immediately from the transcript below and finish a cut-off sentence if you had one. Do not wait for the other party to speak first.\n${resumeTranscript}`
       : '',
   ].join('\n');
 }
@@ -130,6 +130,8 @@ export function createGeminiSession({
   let hangupTimer = null;
   let geminiWs = null;
   let pendingGeminiWs = null;
+  // Sockets we have finished with. Later turnComplete / transcripts on them must not duplicate a flushed turn.
+  const retiredSockets = new WeakSet();
   let resumptionHandle = null;
   let reconnecting = false;
   let totalReconnects = 0;
@@ -291,7 +293,6 @@ export function createGeminiSession({
       speakFirstTriggered ||
       sawAnyTurnActivity ||
       speakFirstTimer ||
-      totalReconnects > 0 ||
       callRecord.transcript.length > 0
     ) {
       return;
@@ -322,6 +323,28 @@ export function createGeminiSession({
     } else {
       speakFirstTimer = setTimeout(trigger, speakFirstDelayMs);
     }
+  };
+
+  // Fresh sessions have no VAD history. A continuation turn makes the model speak
+  // without waiting for a new utterance (speak-first is only for the initial greeting).
+  const sendFreshResumeWake = () => {
+    if (closed || hangupPending || !geminiReady) return;
+    cancelSpeakFirst();
+    sendToGemini({
+      clientContent: {
+        turns: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: 'The call reconnected. Continue from the conversation so far and respond now. If you were cut off, finish that thought. Do not re-introduce yourself. If you already said goodbye, call end_call.',
+              },
+            ],
+          },
+        ],
+        turnComplete: true,
+      },
+    });
   };
 
   const cancelHangup = (cancelReason) => {
@@ -519,6 +542,7 @@ export function createGeminiSession({
     });
 
     ws.on('message', async (raw) => {
+      if (retiredSockets.has(ws)) return;
       if (ws !== geminiWs && ws !== pendingGeminiWs) return;
       let msg;
       try {
@@ -539,6 +563,7 @@ export function createGeminiSession({
           console.log(`[CALL ${callRecord.callId}] Gemini Live session handed off (${model}, voice=${voice})`);
           flushPendingAudio();
           if (oldWs && (oldWs.readyState === WebSocket.OPEN || oldWs.readyState === WebSocket.CONNECTING)) {
+            retiredSockets.add(oldWs);
             try {
               oldWs.close(1000, 'goAway_handoff');
             } catch {}
@@ -549,7 +574,11 @@ export function createGeminiSession({
           const label = mode === 'fresh' ? 'reconnected_fresh' : mode === 'resume' ? 'resumed' : 'ready';
           console.log(`[CALL ${callRecord.callId}] Gemini Live session ${label} (${model}, voice=${voice})`);
           flushPendingAudio();
-          maybeScheduleSpeakFirst();
+          if (mode === 'fresh' && (callRecord.transcript.length > 0 || sawAnyTurnActivity)) {
+            sendFreshResumeWake();
+          } else {
+            maybeScheduleSpeakFirst();
+          }
         }
         return;
       }
@@ -721,8 +750,13 @@ export function createGeminiSession({
         });
         return;
       }
-      // If we already replaced or retired this socket, ignore its close
+      // Replaced, watchdog-retired, or already torn down. Do not flush that socket's successor.
       if (ws !== geminiWs) return;
+      retiredSockets.add(ws);
+      // Partial turn must hit the transcript before resume context or the hangup decision.
+      flushTurn();
+      if (geminiWs === ws) geminiWs = null;
+      if (closed) return;
       geminiReady = false;
       reconnecting = false;
       const canReconnect =
@@ -762,6 +796,8 @@ export function createGeminiSession({
         connectGemini({ mode: 'resume' });
         return;
       }
+      // A buffered farewell already scheduled hangup. cleanup() would clear that timer.
+      if (hangupPending && twilioWs && twilioWs.readyState === WebSocket.OPEN) return;
       cleanup();
     });
   }
@@ -776,8 +812,14 @@ export function createGeminiSession({
       const silentMs = Date.now() - activeSpeechSinceMs;
       if (silentMs < deafWatchdogMs) return;
 
+      // Flush before the fresh session's open handler builds resume context.
+      flushTurn();
+      if (closed) return;
+      const hangingUp = hangupPending;
       console.warn(
-        `[CALL ${callRecord.callId}] Deaf-session watchdog triggered (${silentMs}ms active speech with no Gemini response) — opening fresh session...`
+        hangingUp
+          ? `[CALL ${callRecord.callId}] Deaf-session watchdog triggered (${silentMs}ms active speech with no Gemini response) — buffered farewell, hanging up`
+          : `[CALL ${callRecord.callId}] Deaf-session watchdog triggered (${silentMs}ms active speech with no Gemini response) — opening fresh session...`
       );
       callRecord.events.push({
         time: new Date().toISOString(),
@@ -792,9 +834,14 @@ export function createGeminiSession({
       const zombieWs = geminiWs;
       geminiWs = null;
       if (zombieWs) {
+        retiredSockets.add(zombieWs);
         try {
           zombieWs.close(1000, 'deaf_watchdog');
         } catch {}
+      }
+      if (hangingUp) {
+        if (!(twilioWs && twilioWs.readyState === WebSocket.OPEN)) cleanup();
+        return;
       }
       if (totalReconnects < MAX_TOTAL_RECONNECTS && (!twilioWs || twilioWs.readyState === WebSocket.OPEN)) {
         totalReconnects++;

@@ -2,6 +2,10 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 Flush partial Gemini turns and wake a fresh reconnect
+- On Gemini socket close and on the deaf-session watchdog, `flushTurn()` runs before a fresh session is seeded or a hangup is decided. A buffered farewell (`isFarewellText`) schedules the goodbye hangup and does not open another session. `cleanup()` no longer cancels that timer while Twilio is still up. A socket that already closed ignores a later `turnComplete`, so the flushed line is not written twice. `scheduleHangup` still no-ops once the call is closed.
+- Fresh reconnects (`1007` / `1011` / deaf watchdog) send a continuation `clientContent` after `setupComplete` so the new session speaks without waiting for a new utterance. The resume prompt says the line is already up. Call `359d90ac1b08` kept forwarding audio after the drop (`lastAudioSentAt` through hangup) while `lastServerContentAt` froze at the `1007`. Speak-first does not run once the transcript exists. The watchdog did not fire again because every later frame stayed under RMS 350; that threshold does not block `sendPcmBatch`.
+
 ## 2026-12-01 Gemini pre-connect, buffering, speak-first, and audio batching
 - Added `createGeminiSession` in `src/gemini_bridge.js` + `bridge.preconnect(callId)` in `src/server.js` / `src/call.js` so Gemini Live connects while Twilio dials.
 - Buffered pre-ready Twilio `media` frames (up to 4s) and flushed on `setupComplete`; switched from deprecated `realtimeInput.mediaChunks` to `realtimeInput.audio` with 100ms (5-frame) batching to prevent `1007` drops and reduce WS overhead.
