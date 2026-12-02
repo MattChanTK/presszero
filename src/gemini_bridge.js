@@ -51,7 +51,7 @@ export const GREET_KICK_MS = 2000;
 export const BARGE_SUSTAIN_MS = 1000;
 export const BARGE_IN_MAX_GRACE_MS = 500;
 export const BARGE_MIN_CONTENT_MS = 1500;
-export const ACTIVITY_END_SILENCE_MS = 600;
+export const ACTIVITY_END_SILENCE_MS = 400;
 export const ECHO_TAIL_MS = 300;
 export const ECHO_COUPLING = 0.45;
 export const ACTIVITY_MAX_MS = 6000;
@@ -266,6 +266,8 @@ export function createGeminiSession({
   reconnectApologyMs = RECONNECT_APOLOGY_MS,
   goAwayTurnWaitMs = GOAWAY_TURN_WAIT_MS,
   goAwayTimeLeftMarginMs = GOAWAY_TIMELEFT_MARGIN_MS,
+  testGoAwayAfterMs = 0,
+  testGoAwayEveryMs = 0,
   onHangupRequested,
   onUpdate,
   onFinished,
@@ -298,6 +300,7 @@ export function createGeminiSession({
   let hangupGraceTimer = null;
   let geminiWs = null;
   let goAwayTimer = null;
+  let testGoAwayTimer = null;
   let goAwayArmed = false;
   let goAwayDone = false;
   // Sockets we have finished with. Later turnComplete / transcripts on them must not duplicate a flushed turn.
@@ -1130,6 +1133,8 @@ export function createGeminiSession({
     reconnectTimer = null;
     if (goAwayTimer) clearTimeout(goAwayTimer);
     goAwayTimer = null;
+    if (testGoAwayTimer) clearTimeout(testGoAwayTimer);
+    testGoAwayTimer = null;
     if (livenessTimer) {
       clearInterval(livenessTimer);
       livenessTimer = null;
@@ -1172,22 +1177,66 @@ export function createGeminiSession({
     if (pcmBatch.length) pendingPcmFrames.push(...pcmBatch.splice(0, pcmBatch.length));
     while (pendingPcmFrames.length > maxPendingFrames) pendingPcmFrames.shift();
     geminiWs = null;
-    if (old) {
+    let openedNext = false;
+    const openNext = () => {
+      if (openedNext || closed) return;
+      openedNext = true;
+      callRecord.events.push({
+        time: new Date().toISOString(),
+        type: 'gemini_go_away_handover',
+        mode: 'resume',
+        midSentence: cutOff,
+      });
+      notifyUpdate();
+      connectGemini({ mode: 'resume' });
+    };
+    if (old && old.readyState !== WebSocket.CLOSED) {
       old._localClose = true;
       retiredSockets.add(old);
+      if (typeof old.once === 'function') old.once('close', openNext);
       try {
         old.close(1000, 'goAway_handoff');
-      } catch {}
+      } catch {
+        openNext();
+      }
+      if (!openedNext) {
+        // A socket that never emits close must not leave the line without a session.
+      }
+    } else {
+      if (old) {
+        old._localClose = true;
+        retiredSockets.add(old);
+      }
+      openNext();
     }
-    callRecord.events.push({
+  }
+
+  function noteGoAway(timeLeft, { synthetic = false } = {}) {
+    console.log(
+      `[CALL ${callRecord.callId}] Gemini ${synthetic ? 'synthetic ' : ''}goAway (timeLeft=${timeLeft || 'soon'}) — close this socket, then resume`
+    );
+    const event = {
       time: new Date().toISOString(),
-      type: 'gemini_go_away_handover',
-      mode: 'resume',
-      midSentence: cutOff,
-    });
+      type: 'gemini_go_away',
+      timeLeft: timeLeft || null,
+    };
+    if (synthetic) event.synthetic = true;
+    callRecord.events.push(event);
     notifyUpdate();
-    // Not a liveness failure. The new socket opens only after the old one is closed.
-    connectGemini({ mode: 'resume' });
+  }
+
+  const SYNTHETIC_GOAWAY_TIME_LEFT = '60s';
+
+  function fireSyntheticGoAway() {
+    testGoAwayTimer = null;
+    if (closed || hangupPending) return;
+    if (!resumptionHandle || goAwayArmed || goAwayDone) {
+      testGoAwayTimer = armTimer(fireSyntheticGoAway, 50);
+      return;
+    }
+    noteGoAway(SYNTHETIC_GOAWAY_TIME_LEFT, { synthetic: true });
+    beginGoAwayHandover(SYNTHETIC_GOAWAY_TIME_LEFT);
+    if (testGoAwayEveryMs > 0) testGoAwayTimer = armTimer(fireSyntheticGoAway, testGoAwayEveryMs);
   }
 
   function beginGoAwayHandover(timeLeft) {
@@ -1419,17 +1468,7 @@ export function createGeminiSession({
         }
       }
 
-      if (msg.goAway) {
-        console.log(
-          `[CALL ${callRecord.callId}] Gemini sent goAway (timeLeft=${msg.goAway.timeLeft || 'soon'}) — close this socket, then resume`
-        );
-        callRecord.events.push({
-          time: new Date().toISOString(),
-          type: 'gemini_go_away',
-          timeLeft: msg.goAway.timeLeft || null,
-        });
-        notifyUpdate();
-      }
+      if (msg.goAway) noteGoAway(msg.goAway.timeLeft || null);
 
       if (ws === faultSocket && faultDropAt != null && Date.now() >= faultDropAt) return;
 
@@ -1699,6 +1738,7 @@ export function createGeminiSession({
   }
 
   connectGemini({ mode: 'initial' });
+  if (testGoAwayAfterMs > 0) testGoAwayTimer = armTimer(fireSyntheticGoAway, testGoAwayAfterMs);
 
   const tickMs = Math.min(
     100,

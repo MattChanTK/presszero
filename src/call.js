@@ -47,6 +47,8 @@ Options:
   --max-minutes <num>   Safety hangup timeout in minutes (default: 30)
   --public-url <url>    Override PUBLIC_URL (skips auto cloudflared tunnel)
   --dry-run             Validate config and print system prompt without calling
+  --test-goaway-after <sec>  Test only. Fire the goAway handover after this many seconds (off if omitted)
+  --test-goaway-every <sec>  Test only. Repeat that handover every N seconds
 `);
 }
 
@@ -183,6 +185,10 @@ async function main() {
   const port = Number(process.env.PORT || DEFAULT_PORT);
   const maxMinutes = Number(args['max-minutes'] || DEFAULT_MAX_MINUTES);
   const callerName = args['caller-name'] || process.env.CALLER_NAME || 'the caller';
+  const testGoAwayAfterSec = Number(args['test-goaway-after'] || process.env.TEST_GOAWAY_AFTER || 0);
+  const testGoAwayEverySec = Number(args['test-goaway-every'] || process.env.TEST_GOAWAY_EVERY || 0);
+  const testGoAwayAfterMs = testGoAwayAfterSec > 0 ? testGoAwayAfterSec * 1000 : testGoAwayEverySec > 0 ? testGoAwayEverySec * 1000 : 0;
+  const testGoAwayEveryMs = testGoAwayEverySec > 0 ? testGoAwayEverySec * 1000 : 0;
 
   if (args['dry-run']) {
     const { buildSystemPrompt } = await import('./gemini_bridge.js');
@@ -251,6 +257,8 @@ async function main() {
     model,
     voice,
     language,
+    testGoAwayAfterMs,
+    testGoAwayEveryMs,
     twilioClient,
     callsMap,
     onCallDone: (record, paths) => {

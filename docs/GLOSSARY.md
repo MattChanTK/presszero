@@ -12,7 +12,7 @@ One name per thing, so a bug report, ticket or chat can point at it without a sc
 | Phase | `ivr`, `hold`, or `human`. The model sets it with `set_phase`. Hold turns probes and check-ins off | src/liveness.js |
 | Probe | Hidden text turn that asks Gemini to call `ack`. No answer reconnects. The caller does not hear it | src/liveness.js |
 | Check-in | After a spoken model turn, in any phase except `hold`, a short varied check-in twice (12s quiet), then a polite `end_call` | src/liveness.js |
-| Barge-in | Local VAD. Server activity detection is off. `activityStart` interrupts the model. A short "mhm" does not. A real talk-over lets the current sentence finish, or 1.5s, then Twilio `clear` | src/gemini_bridge.js |
+| Barge-in | Local VAD. Server activity detection is off. `activityStart` interrupts the model. A short "mhm" does not. A real talk-over lets the current sentence finish, or 500ms, then Twilio `clear` | src/gemini_bridge.js |
 | Bridge | The local relay between Twilio Media Streams and Gemini Live | src/gemini_bridge.js |
 | Playback mark | Twilio Media Streams `mark` the bridge sends after goodbye audio; hangup waits for Twilio to echo it, then a short pad | src/gemini_bridge.js |
 | Tunnel | Public HTTPS route Twilio uses to reach the local server (Cloudflare or localhost.run) | src/call.js |

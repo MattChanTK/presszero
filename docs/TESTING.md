@@ -6,8 +6,8 @@ Each suite: what it covers, when it runs, what it blocks. `kit/tools/check.sh` r
 |---|---|---|---|
 | `node src/test_audio.js` | μ-law/PCM sizing, DTMF synthesis | `kit/tools/check.sh` (via `KIT_CHECKS`), CI `tests` | merge (`tests` required) |
 | `node src/test_mcp_server.js` | stdio MCP JSON-RPC framing, `list_call_logs`, `read_call_log`, arg validation | `kit/tools/check.sh` (via `KIT_CHECKS`), CI `tests` | merge (`tests` required) |
-| `node src/test_gemini_bridge.js` | `classifyNonSpeech`, manual VAD, barge grace (sentence or 1.5s), greet kick, goAway close-then-resume, silence, hold-music, probe, reconnect window, playback-mark hangup, silent reconnect, bracket filter | `kit/tools/check.sh` (via `KIT_CHECKS`), CI `tests` | merge (`tests` required) |
-| `node src/test_liveness.js` | probe, phase, hold, 12s check-in after an ivr greeting, failure window, Air Canada `c4876334e6b6` replay | `kit/tools/check.sh` (via `KIT_CHECKS`), CI `tests` | merge (`tests` required) |
+| `node src/test_gemini_bridge.js` | `classifyNonSpeech`, manual VAD, barge grace (sentence or 500ms), greet kick, goAway close-then-resume, silence, hold-music, probe, reconnect window, playback-mark hangup, silent reconnect, bracket filter | `kit/tools/check.sh` (via `KIT_CHECKS`), CI `tests` | merge (`tests` required) |
+| `node src/test_goaway_server.js` | Local fake Gemini `ws` server: real `goAway` and `--test-goaway-after` use the same handover. Old socket closed before the new one opens, handle replayed, gap audio in order, no `1008` | `kit/tools/check.sh` (via `KIT_CHECKS`), CI `tests` | merge (`tests` required) |
 | kit self-tests | kit tools | `kit/tools/check.sh`, CI `tests` | merge |
 | `node src/spike_liveness.js` | Live Gemini, no phone. S1–S5 in `docs/design/LIVENESS.md`. Needs `GEMINI_API_KEY` | by hand on Matthew's Mac; a few cents of Gemini, no Twilio | — |
 | Manual call | end-to-end call via `npm run call` | by hand only; bills Twilio + Gemini, ask first | — |

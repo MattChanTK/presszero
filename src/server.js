@@ -121,6 +121,8 @@ export function startBridgeServer({
   model = DEFAULT_GEMINI_LIVE_MODEL,
   voice = DEFAULT_GEMINI_VOICE,
   language = DEFAULT_GEMINI_LANGUAGE,
+  testGoAwayAfterMs = 0,
+  testGoAwayEveryMs = 0,
   twilioClient,
   callsMap = new Map(),
   onCallDone,
@@ -202,6 +204,8 @@ export function startBridgeServer({
     model: callRecord.model || model,
     voice: callRecord.voice || voice,
     language: callRecord.language || language,
+    testGoAwayAfterMs,
+    testGoAwayEveryMs,
     onHangupRequested: async (callSid) => {
       if (twilioClient && callSid) {
         try {
