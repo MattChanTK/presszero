@@ -4,7 +4,7 @@ CLI entry point (`npm run call` / `presszero` bin) that validates `.env`, starts
 
 ## Key Flow
 1. Parses flags (`--to`, `--goal`, `--context`, `--context-file`, `--caller-name`, `--voice`, `--language`, `--model`, `--max-minutes`, `--public-url`, `--dry-run`, `--test-goaway-after`, `--test-goaway-every`).
-2. In `--dry-run`, prints config status and the generated system prompt without dialing.
+2. In `--dry-run`, prints config status and the generated system prompt (imported from `presszero/gemini-bridge`) without dialing. The live call path starts `src/server.js`, which imports that same module.
 3. Starts `startBridgeServer` on `PORT` (default `8787`) and opens a public HTTPS tunnel:
    - `PUBLIC_URL` / `--public-url` if provided
    - Named Cloudflare Tunnel (`CLOUDFLARE_TUNNEL_TOKEN` + `CLOUDFLARE_TUNNEL_URL`)

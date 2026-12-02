@@ -8,4 +8,4 @@ Local HTTP + WebSocket bridge server and atomic call-log persistence.
   - `GET /health` — Returns `{ ok: true, activeCalls }` (used for tunnel readiness checks).
   - `GET/POST /twiml/:callId` — Returns TwiML `<Connect><Stream url="wss://.../media-stream/:callId" /></Connect>`.
   - `POST /status/:callId` — Receives Twilio `CallStatus` webhooks and updates/finalizes call logs.
-  - `WS /media-stream/:callId` — Upgrades Twilio Media Stream connections and attaches `attachGeminiBridge`.
+  - `WS /media-stream/:callId` — Upgrades Twilio Media Stream connections and attaches `attachGeminiBridge` from `presszero/gemini-bridge` (the same module the package exports).

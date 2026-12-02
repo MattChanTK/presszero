@@ -2,6 +2,11 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 Package exports for audio and the Gemini bridge
+- `package.json` `exports`: `presszero/audio` and `presszero/gemini-bridge`. Install with `github:MattChanTK/presszero#<ref>` from a Node 20 ESM app.
+- Audio helpers `encodeMulaw`, `decodeMulaw`, `mulawToLinearSample`, `resampleLinear` (factor 2), `resampleBox` (factor 3) are the same math the Twilio/Gemini converters already used.
+- `createGeminiBridge({ transport, ... })` takes `sendAudio` / `clear` / `mark` / `isOpen` and caller audio via `pushMulaw8k` or `pushPcm16k`. `attachTwilio` calls those same functions and installs the Media Stream JSON transport. `src/call.js` and `src/server.js` import `presszero/gemini-bridge`. PR 16 constants unchanged (`ACTIVITY_END_SILENCE_MS` 400, `BARGE_SUSTAIN_MS` 1000, `BARGE_IN_MAX_GRACE_MS` 500). `src/test_package_exports.js` imports the package name.
+
 ## 2026-12-02 Caller turn ends at 400ms, and a test goAway flag
 - `ACTIVITY_END_SILENCE_MS` is 400. Matthew chose that after call `680c2f7d5e92` (6.5 min, fruits heard, 11 barge caps, turn latency p50 748ms).
 - `--test-goaway-after <sec>` and `TEST_GOAWAY_AFTER` fire the real goAway handover with `timeLeft` `60s` and log `gemini_go_away` `{synthetic:true}`. Off by default. `--test-goaway-every <sec>` or `TEST_GOAWAY_EVERY` repeats it. The new socket opens only after the old one has closed. `node src/test_goaway_server.js` drives that path with a local fake Gemini socket, no network and no keys.

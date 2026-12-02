@@ -6,6 +6,18 @@
   "bin": {
     "presszero": "src/call.js"
   },
+  "exports": {
+    "./audio": "./src/audio.js",
+    "./gemini-bridge": "./src/gemini_bridge.js"
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "call": "node src/call.js",
     "server": "node src/server.js",
@@ -13,7 +25,8 @@
     "test-audio": "node src/test_audio.js",
     "test-mcp": "node src/test_mcp_server.js",
     "test-gemini": "node src/test_gemini_bridge.js",
-    "test-liveness": "node src/test_liveness.js"
+    "test-liveness": "node src/test_liveness.js",
+    "test-package": "node src/test_package_exports.js"
   },
   "dependencies": {
     "dotenv": "^16.4.7",
