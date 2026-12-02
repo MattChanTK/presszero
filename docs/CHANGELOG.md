@@ -2,6 +2,12 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 Caller words during the story, and a cancelled hangup stayed mute
+- `BARGE_IN_MAX_GRACE_MS` is 500. `BARGE_SUSTAIN_MS` stays 1000.
+- Call `b2730aa10002`: "banana" during the story never reached the model. Manual VAD only hears audio between `activityStart` and `activityEnd`. A short overlap was thrown away when the bot turn ended, and a `turnComplete` during the grace wiped the buffer. On a barge, the order is `activityStart`, then every buffered caller frame since speech onset, then live audio. A backchannel of at least 200ms is delivered the same way when the bot turn completes. Shorter bursts are dropped as noise.
+- Replies were 10–30s late, with 43 activity pairs. Inbound energy was the bot's own echo, so a caller turn stayed open. While bot audio is playing, and for `ECHO_TAIL_MS` (300) after, speech must clear `max(speech floor, outbound RMS * 0.45)`. Echo does not open a non-barge turn. An open activity is closed after `ACTIVITY_MAX_MS` (6000) or after echo-aware silence. `vad_state` is only logged for a burst of at least 200ms.
+- `end_call` mid-story, then the caller spoke and the hangup was cancelled, and the bot never spoke again. `turnComplete` still set `hangupAudioClosed`, so later bot audio was dropped. Cancelling the hangup clears that flag and the other end_call gates, and a hidden note says the call continues.
+
 ## 2026-12-02 Barge cap left the activity machine stuck
 - Call `1ee23b833dfa` heard two barge caps (`How come the tree...`, `orange apple`) and the bot said it could continue. After that, no caller transcripts at all. Check-in twice, then `end_call` `no_response`. `errors` was empty.
 - Root cause: `commitBargeClear` on a caller who had already stopped sent `activityStart` and `activityEnd`, then left `bargeDetectedAt` set and `bargeCleared` true. The next utterance requires `!bargeDetectedAt` to open a turn, so every later word was ignored.

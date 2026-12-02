@@ -49,10 +49,13 @@ export const LIVE_ACTIVITY_DETECTION = {
 };
 export const GREET_KICK_MS = 2000;
 export const BARGE_SUSTAIN_MS = 1000;
-export const BARGE_IN_MAX_GRACE_MS = 1500;
+export const BARGE_IN_MAX_GRACE_MS = 500;
 export const BARGE_MIN_CONTENT_MS = 1500;
 export const ACTIVITY_END_SILENCE_MS = 600;
-export const BOT_AUDIBLE_MS = 1200;
+export const ECHO_TAIL_MS = 300;
+export const ECHO_COUPLING = 0.45;
+export const ACTIVITY_MAX_MS = 6000;
+export const OVERLAP_MIN_MS = 200;
 export const VAD_TRANSCRIPT_WATCHDOG_MS = 4000;
 export const GREET_KICK_TEXT =
   'The call is connected. No one has spoken. Greet the other person now in one short line, then wait.';
@@ -173,7 +176,8 @@ export function buildSystemPrompt({
     '- A backchannel ("mhm", "yeah", "ok", "uh-huh") means keep going. It is not an interruption and not a request to stop.',
     '- If you are actually interrupted, stop and listen. Then continue from the exact place you stopped. Never restart from the beginning. If the bridge says to say "sorry, go ahead", say only that and wait.',
     '- A story, explanation, or other long answer is one continuous turn. Do not stop after each sentence. Do not pause to ask if they are following.',
-    '- Stopping a story or a topic is not ending the call. Call `end_call` only after a clear goodbye, they say they are done, or the goal is truly complete. If it is ambiguous, ask "anything else, or should I let you go?"',
+    '- Never claim a power you do not have. Do not say you listen while you speak, or that you detect speech instantly. If you are not sure what you heard, say so.',
+    '- Never call `end_call` in the middle of a story or an explanation. Call it only after a clear goodbye, they say they are done, or the goal is truly complete. Stopping a story or a topic is not ending the call. If it is ambiguous, ask "anything else, or should I let you go?"',
     '- Never say you asked or said something you did not. If you are unsure what was said, ask a plain question.',
     '- If a live person goes quiet, check in naturally in your own short words. Never repeat a check-in you already said. Vary it ("you still with me?", "hello?", "did I lose you?"). If the bridge asks you to check in, follow that note and say only the check-in. If it asks you to end the call, say a brief goodbye and call `end_call`. After `end_call`, say nothing. Do not announce that the call ended or was terminated.',
     '- Whenever a human representative introduces themselves or you are transferred to a new person, call `set_speaker_name` with their name (e.g. "David", "Nate (Umbrella)") so the transcript labels speakers clearly.',
@@ -181,7 +185,7 @@ export function buildSystemPrompt({
     '- ONLY share personal details that the rep explicitly asks for. Never volunteer extra info.',
     '- NEVER share Social Security Numbers, bank/credit card numbers, or authorize binding/purchasing any policy or service.',
     `- If the rep asks for information you do not have or asks to bind/pay, politely say you will confirm with ${callerName} and follow up later.`,
-    '- Once you have all the requested numbers/answers (or hit a dead end), thank the rep politely, say goodbye, and IMMEDIATELY call the `end_call` tool with a clear summary of everything learned.',
+    '- Once you have all the requested numbers/answers (or hit a dead end), thank the rep, say goodbye, then call `end_call`. Do not call `end_call` until that goodbye has been said.',
     resuming
       ? `\n## Conversation So Far (Reconnected — continue naturally, do NOT re-introduce yourself)\nCurrent phase: ${phase || 'ivr'}.\nThe line is already up. Continue from the transcript. Do not re-introduce yourself. Do not mention a drop or apologize. Stay silent unless you still owe the caller a reply, or you are told you were cut off mid-sentence.\n${resumeTranscript}`
       : '',
@@ -746,12 +750,16 @@ export function createGeminiSession({
     hangupPending = false;
     hangupDeferMark = false;
     hangupPostToolAudio = false;
+    hangupAudioClosed = false;
+    hangupCloseAudioAfterTurn = false;
+    hangupAwaitingGoodbye = false;
     callRecord.events.push({
       time: new Date().toISOString(),
       type: 'hangup_cancelled',
       reason: cancelReason,
     });
     notifyUpdate();
+    sendHiddenTurn('The call continues. The caller just spoke. Answer them now. Do not end the call.');
   };
 
   // Twilio echoes a mark after every media frame queued before it has played.
@@ -841,10 +849,23 @@ export function createGeminiSession({
     schedulePlaybackMark();
   };
 
+  let outboundRms = 0;
+  let outboundRmsAt = 0;
+
   const botIsAudible = (at) => {
     if (modelAudioThisTurn) return true;
     if (lastBotAudioAtMs == null) return false;
-    return at - lastBotAudioAtMs < BOT_AUDIBLE_MS;
+    return at - lastBotAudioAtMs < ECHO_TAIL_MS;
+  };
+
+  const speechThreshold = (at) => {
+    if (!botIsAudible(at) || outboundRms <= 0) return speechRmsThreshold;
+    const level = modelAudioThisTurn
+      ? outboundRms
+      : Math.max(0, at - outboundRmsAt) >= ECHO_TAIL_MS
+        ? 0
+        : outboundRms * (1 - Math.max(0, at - outboundRmsAt) / ECHO_TAIL_MS);
+    return Math.max(speechRmsThreshold, level * ECHO_COUPLING);
   };
 
   const logVad = (type, extra = {}) => {
@@ -923,6 +944,16 @@ export function createGeminiSession({
     }
   };
 
+  const flushOverlap = () => {
+    const durMs = bargeLeadIn.length * 20;
+    if (activityOpen || durMs < OVERLAP_MIN_MS) {
+      if (!activityOpen) bargeLeadIn.length = 0;
+      return;
+    }
+    openActivity('after_bot_turn');
+    closeActivity('after_bot_turn');
+  };
+
   const maybeBargeGrace = (at) => {
     if (!bargeDetectedAt || bargeCleared) return;
     if (at - bargeDetectedAt >= BARGE_IN_MAX_GRACE_MS) commitBargeClear('cap');
@@ -953,14 +984,13 @@ export function createGeminiSession({
   const onCallerFrame = (pcmBuf) => {
     const at = now();
     const rms = computePcm16Rms(pcmBuf);
-    const loud = rms >= speechRmsThreshold;
+    const loud = rms >= speechThreshold(at);
     const audible = botIsAudible(at);
     if (loud) {
       if (!speechActive) {
         speechActive = true;
         speechStartedAt = at;
         vadResyncedForBurst = false;
-        logVad('vad_state', { edge: 'speech_start', audible });
       }
       lastSpeechAt = at;
       if (!activityOpen && bargeLeadIn.length < 200) bargeLeadIn.push(pcmBuf);
@@ -977,7 +1007,7 @@ export function createGeminiSession({
     } else if (speechActive && lastSpeechAt != null && at - lastSpeechAt >= ACTIVITY_END_SILENCE_MS) {
       bargeSpeechDur = lastSpeechAt - speechStartedAt;
       speechActive = false;
-      logVad('vad_state', { edge: 'speech_end', durMs: bargeSpeechDur });
+      if (bargeSpeechDur >= OVERLAP_MIN_MS) logVad('vad_state', { edge: 'speech_end', durMs: bargeSpeechDur });
       if (activityOpen) {
         closeActivity('silence');
         live.onServerCallerTurnEnd();
@@ -988,10 +1018,13 @@ export function createGeminiSession({
       }
       speechStartedAt = null;
       lastSpeechAt = null;
-      if (!bargeDetectedAt) bargeLeadIn.length = 0;
+      if (!bargeDetectedAt && bargeSpeechDur < OVERLAP_MIN_MS) bargeLeadIn.length = 0;
     }
     maybeBargeGrace(at);
     maybeVadWatchdog(at);
+    if (activityOpen && activityOpenedAt != null && at - activityOpenedAt >= ACTIVITY_MAX_MS) {
+      closeActivity('max');
+    }
     maybeFireGreet();
   };
 
@@ -1459,6 +1492,9 @@ export function createGeminiSession({
             } else if (hangupAudioClosed) {
               // The goodbye turn is over. Do not play a later narration.
             } else if (mulawB64 && streamSid) {
+              const rawPcm = Buffer.from(part.inlineData.data, 'base64');
+              outboundRms = computePcm16Rms(rawPcm);
+              outboundRmsAt = now();
               sendToTwilio({
                 event: 'media',
                 streamSid,
@@ -1490,12 +1526,13 @@ export function createGeminiSession({
           flushTurn();
           modelAudioThisTurn = false;
           dropAiAudio = false;
-          if (hangupCloseAudioAfterTurn || (hangupAwaitingGoodbye && spoken)) {
+          if (hangupPending && (hangupCloseAudioAfterTurn || (hangupAwaitingGoodbye && spoken))) {
             hangupAudioClosed = true;
             hangupAwaitingGoodbye = false;
             hangupCloseAudioAfterTurn = false;
           }
           live.onTurnComplete({ spoken });
+          flushOverlap();
           resetVad('turn_complete');
           drainLiveness();
           if (hangupDeferMark && !hangupPostToolAudio) armHangupGrace();

@@ -134,7 +134,7 @@ for (const sample of [
   const realtime = geminiWs.sent[0].setup?.realtimeInputConfig;
   assert.equal(LIVE_ACTIVITY_DETECTION.activityHandling, 'START_OF_ACTIVITY_INTERRUPTS');
   assert.equal(LIVE_ACTIVITY_DETECTION.disabled, true);
-  assert.equal(BARGE_IN_MAX_GRACE_MS, 1500);
+  assert.equal(BARGE_IN_MAX_GRACE_MS, 500);
   assert.equal(GREET_KICK_MS, 2000);
   assert.equal(realtime?.activityHandling, LIVE_ACTIVITY_DETECTION.activityHandling);
   assert.deepEqual(realtime?.automaticActivityDetection, {
@@ -1944,7 +1944,8 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.match(prompt, /mhm/);
   assert.match(prompt, /Never say you asked or said something you did not/);
   assert.match(prompt, /After `end_call`, say nothing/);
-  assert.match(prompt, /Stopping a story/);
+  assert.match(prompt, /Never call `end_call` in the middle of a story/);
+  assert.match(prompt, /detect speech instantly/);
   assert.match(prompt, /anything else, or should I let you go\?/);
   assert.match(prompt, /Never restart/);
   assert.doesNotMatch(prompt, /keep hearing the other person while you talk/);
@@ -2057,8 +2058,8 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   sentence.bot();
   sentence.push(loud, 1040);
   assert.equal(sentence.twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'barge-in detected, grace still open');
-  sentence.push(quiet, 800);
-  assert.equal(sentence.twilioWs.sent.filter((m) => m.event === 'clear').length, 0, '0.8s with no sentence end does not clear');
+  sentence.push(quiet, 200);
+  assert.equal(sentence.twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'under 500ms with no sentence end does not clear');
   sentence.ws.receive({ serverContent: { outputTranscription: { text: 'end.' } } });
   assert.equal(sentence.twilioWs.sent.filter((m) => m.event === 'clear').length, 1, 'sentence end at 0.8s clears');
   assert.ok(sentence.callRecord.events.some((e) => e.type === 'barge_clear' && e.reason === 'sentence'));
@@ -2067,10 +2068,20 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   const cap = boot('vad-cap');
   cap.bot();
   cap.push(loud, 1040);
-  cap.push(loud, 1400);
-  assert.equal(cap.twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'under 1.5s does not clear');
-  cap.push(loud, 120);
-  assert.equal(cap.twilioWs.sent.filter((m) => m.event === 'clear').length, 1, 'no boundary clears at 1.5s');
+  assert.equal(cap.twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'barge detected, grace still open');
+  cap.push(loud, 400);
+  assert.equal(cap.twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'under 500ms does not clear');
+  cap.push(loud, 150);
+  assert.equal(cap.twilioWs.sent.filter((m) => m.event === 'clear').length, 1, 'no boundary clears at 500ms');
+  const startAt = cap.ws.sent.findIndex((m) => m.realtimeInput?.activityStart);
+  assert.ok(startAt >= 0);
+  let inside = 0;
+  for (let i = startAt + 1; i < cap.ws.sent.length; i++) {
+    const audio = cap.ws.sent[i].realtimeInput?.audio;
+    if (audio) inside += Buffer.from(audio.data, 'base64').length;
+    else if (cap.ws.sent[i].realtimeInput?.activityEnd) break;
+  }
+  assert.ok(inside >= 50 * 640, 'onset audio is inside the activity window');
   assert.ok(cap.callRecord.events.some((e) => e.type === 'barge_clear' && e.reason === 'cap'));
   cap.twilioWs.emit('close');
 
@@ -2188,6 +2199,151 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.ok(callRecord.events.some((e) => e.type === 'activity_end'));
   assert.ok(callRecord.events.some((e) => e.type === 'vad_state'));
   twilioWs.emit('close');
+}
+
+// 27. Overlap audio is delivered inside an activity window. Echo does not open a turn. A cancelled hangup can speak again.
+{
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const loudPcm = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) loudPcm.writeInt16LE(20000, i * 2);
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const mid = Buffer.alloc(160, linearToMulawSample(800)).toString('base64');
+  const quiet = Buffer.alloc(160, 0xff).toString('base64');
+
+  let t = 0;
+  const backTw = new MockWebSocket('wss://twilio.test/stream');
+  backTw.readyState = WebSocket.OPEN;
+  let backWs = null;
+  createGeminiSession({
+    callRecord: { callId: 'overlap', goal: 'Story', transcript: [], events: [], errors: [] },
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    now: () => t,
+    createWebSocket: () => {
+      backWs = new MockWebSocket('wss://gemini.test');
+      return backWs;
+    },
+  }).attachTwilio(backTw);
+  backTw.receive({ event: 'start', start: { streamSid: 'MZ_OV', callSid: 'CA_OV' } });
+  backWs.open();
+  backWs.receive({ setupComplete: {} });
+  const push = (payload, ms) => {
+    for (let i = 0; i < ms / 20; i++) {
+      t += 20;
+      backTw.receive({ event: 'media', media: { payload } });
+    }
+  };
+  backWs.receive({
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  push(loud, 400);
+  push(quiet, 700);
+  assert.equal(backWs.sent.filter((m) => m.realtimeInput?.activityStart).length, 0, 'short overlap waits for the bot turn');
+  backWs.receive({ serverContent: { turnComplete: true } });
+  const starts = backWs.sent.filter((m) => m.realtimeInput?.activityStart);
+  const ends = backWs.sent.filter((m) => m.realtimeInput?.activityEnd);
+  assert.equal(starts.length, 1);
+  assert.equal(ends.length, 1);
+  const startIdx = backWs.sent.findIndex((m) => m.realtimeInput?.activityStart);
+  const endIdx = backWs.sent.findIndex((m) => m.realtimeInput?.activityEnd);
+  assert.ok(startIdx < endIdx);
+  const between = backWs.sent.slice(startIdx + 1, endIdx).some((m) => m.realtimeInput?.audio);
+  assert.equal(between, true, 'backchannel audio is inside the activity window');
+  backTw.emit('close');
+
+  t = 0;
+  const echoTw = new MockWebSocket('wss://twilio.test/stream');
+  echoTw.readyState = WebSocket.OPEN;
+  let echoWs = null;
+  createGeminiSession({
+    callRecord: { callId: 'echo', goal: 'Story', transcript: [], events: [], errors: [] },
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    now: () => t,
+    createWebSocket: () => {
+      echoWs = new MockWebSocket('wss://gemini.test');
+      return echoWs;
+    },
+  }).attachTwilio(echoTw);
+  echoTw.receive({ event: 'start', start: { streamSid: 'MZ_EC', callSid: 'CA_EC' } });
+  echoWs.open();
+  echoWs.receive({ setupComplete: {} });
+  echoWs.receive({
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: loudPcm.toString('base64') } }] },
+    },
+  });
+  pushEcho: {
+    for (let i = 0; i < 20; i++) {
+      t += 20;
+      echoTw.receive({ event: 'media', media: { payload: mid } });
+    }
+  }
+  assert.equal(echoWs.sent.filter((m) => m.realtimeInput?.activityStart).length, 0, 'echo during bot audio is not a caller turn');
+  echoWs.receive({ serverContent: { turnComplete: true } });
+  for (let i = 0; i < 20; i++) {
+    t += 20;
+    echoTw.receive({ event: 'media', media: { payload: quiet } });
+  }
+  echoTw.receive({ event: 'media', media: { payload: mid } });
+  t += 20;
+  echoTw.receive({ event: 'media', media: { payload: mid } });
+  assert.ok(echoWs.sent.some((m) => m.realtimeInput?.activityStart), 'after the echo tail, real speech opens a turn');
+  echoTw.emit('close');
+
+  t = 0;
+  const hangTw = new MockWebSocket('wss://twilio.test/stream');
+  hangTw.readyState = WebSocket.OPEN;
+  let hangWs = null;
+  let hangups = 0;
+  createGeminiSession({
+    callRecord: { callId: 'unhang', goal: 'Story', transcript: [], events: [], errors: [] },
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    goodbyeHangupDelayMs: 5000,
+    hangupAudioIdleMs: 5000,
+    now: () => t,
+    onHangupRequested: () => {
+      hangups++;
+    },
+    createWebSocket: () => {
+      hangWs = new MockWebSocket('wss://gemini.test');
+      return hangWs;
+    },
+  }).attachTwilio(hangTw);
+  hangTw.receive({ event: 'start', start: { streamSid: 'MZ_UH', callSid: 'CA_UH' } });
+  hangWs.open();
+  hangWs.receive({ setupComplete: {} });
+  hangWs.receive({
+    serverContent: {
+      outputTranscription: { text: 'Once upon a time' },
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  hangWs.receive({
+    toolCall: { functionCalls: [{ id: 'e', name: 'end_call', args: { reason: 'completed_call', summary: 'story' } }] },
+  });
+  hangWs.receive({ serverContent: { turnComplete: true } });
+  const mediaBefore = hangTw.sent.filter((m) => m.event === 'media').length;
+  hangWs.receive({ serverContent: { inputTranscription: { text: 'No, keep going' } } });
+  assert.ok(hangWs.sent.some((m) => m.clientContent && /call continues/i.test(m.clientContent.turns[0].parts[0].text)));
+  hangWs.receive({
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  assert.ok(hangTw.sent.filter((m) => m.event === 'media').length > mediaBefore, 'bot audio plays after hangup cancel');
+  assert.equal(hangups, 0);
+  hangTw.emit('close');
 }
 
 console.log('All Gemini bridge tests passed!');
