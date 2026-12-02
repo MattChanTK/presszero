@@ -129,6 +129,20 @@ export function classifyNonSpeech(text) {
 }
 
 /**
+ * Build model-appropriate `thinkingConfig` for Gemini Live `generationConfig`.
+ * Gemini 2.5 models use numeric `thinkingBudget`; Gemini 3+ models omit `thinkingBudget`
+ * unless `thinkingLevel` is explicitly configured.
+ */
+export function buildThinkingConfig(model, thinkingBudget, thinkingLevel = '') {
+  const isGemini25 = /^(?:models\/)?gemini-2\.5/i.test(String(model || ''));
+  if (isGemini25) {
+    return Number.isFinite(thinkingBudget) ? { thinkingConfig: { thinkingBudget } } : {};
+  }
+  const level = String(thinkingLevel || '').trim();
+  return level ? { thinkingConfig: { thinkingLevel: level } } : {};
+}
+
+/**
  * Create a Gemini Live API session that can be pre-connected before Twilio
  * answers, then attached to a Twilio Media Stream WebSocket via `attachTwilio(ws)`.
  */
@@ -138,6 +152,7 @@ export function createGeminiSession({
   model,
   voice,
   thinkingBudget = Number(process.env.GEMINI_THINKING_BUDGET ?? -1),
+  thinkingLevel = process.env.GEMINI_THINKING_LEVEL || '',
   speakFirstDelayMs = 500,
   deafWatchdogMs = 8000,
   speechRmsThreshold = 350,
@@ -726,7 +741,7 @@ export function createGeminiSession({
                 },
               },
             },
-            ...(Number.isFinite(thinkingBudget) ? { thinkingConfig: { thinkingBudget } } : {}),
+            ...buildThinkingConfig(model, thinkingBudget, thinkingLevel),
           },
           realtimeInputConfig: {
             automaticActivityDetection: {
