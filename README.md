@@ -117,6 +117,47 @@ node src/call.js \
 - Ask for a confirmation or reference number before hanging up.
 ```
 
+## Using as a package
+
+Another Node 20 ESM app can import the same audio helpers and Gemini Live session the CLI uses. Install a git ref (commit, tag, or branch):
+
+```bash
+npm install github:MattChanTK/presszero#<ref>
+```
+
+```js
+import {
+  linearToMulawSample,
+  mulawToLinearSample,
+  encodeMulaw,
+  decodeMulaw,
+  resampleLinear, // factor 2: 8 kHz -> 16 kHz
+  resampleBox, // factor 3: 24 kHz -> 8 kHz
+  twilioMulaw8kToGeminiPcm16k,
+  geminiPcm24kToTwilioMulaw8k,
+  synthesizeDtmfMulawChunks,
+} from 'presszero/audio';
+
+import { createGeminiBridge } from 'presszero/gemini-bridge';
+
+const session = createGeminiBridge({
+  callRecord: { callId, goal, context, callerName, transcript: [], events: [], errors: [] },
+  apiKey: process.env.GEMINI_API_KEY,
+  model: 'gemini-3.8-live',
+  voice: 'Charon',
+  transport: {
+    sendAudio(mulaw8kBase64) { /* play 8 kHz mu-law */ },
+    clear() { /* drop queued playback */ },
+    mark(name) { /* optional; echo with session.markPlayed(name) */ },
+    isOpen() { return true; },
+  },
+});
+session.start({ streamSid: 'local' });
+session.pushMulaw8k(callerMulaw8kBase64); // or session.pushPcm16k(pcm16le16kHz)
+```
+
+`node src/call.js` loads this module (`presszero/gemini-bridge`). Twilio Media Streams is the transport inside `attachTwilio`. Pass `transport` to use another line. No second copy of the bridge.
+
 ## MCP Server (Use From Any AI Agent)
 
 `src/mcp_server.js` exposes three native MCP tools over stdio:

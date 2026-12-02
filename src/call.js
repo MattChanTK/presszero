@@ -191,7 +191,7 @@ async function main() {
   const testGoAwayEveryMs = testGoAwayEverySec > 0 ? testGoAwayEverySec * 1000 : 0;
 
   if (args['dry-run']) {
-    const { buildSystemPrompt } = await import('./gemini_bridge.js');
+    const { buildSystemPrompt } = await import('presszero/gemini-bridge');
     console.log('=== DRY RUN ===');
     console.log(`To: ${args.to}`);
     console.log(`From: ${twilioFrom || '(not set)'}`);

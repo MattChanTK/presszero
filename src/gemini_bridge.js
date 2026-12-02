@@ -227,8 +227,16 @@ export function buildThinkingConfig(model, thinkingBudget, thinkingLevel = '') {
 }
 
 /**
- * Create a Gemini Live API session that can be pre-connected before Twilio
- * answers, then attached to a Twilio Media Stream WebSocket via `attachTwilio(ws)`.
+ * Create a Gemini Live API session that can be pre-connected before the audio
+ * line is up. Twilio Media Streams attach with `attachTwilio(ws)`. Any other
+ * line uses `transport` and the same `start` / `pushMulaw8k` / `pushPcm16k` /
+ * `markPlayed` / `stop` path (see `createGeminiBridge`).
+ *
+ * @param {object} opts
+ * @param {{ sendAudio: (mulaw8kBase64: string) => void, clear?: () => void, mark?: (name: string) => void, isOpen?: () => boolean }} [opts.transport]
+ *   Audio out. `sendAudio` gets 8 kHz mu-law base64 (bot audio and DTMF).
+ *   `clear` drops queued playback. `mark` asks the line to echo `markPlayed(name)`
+ *   after that audio has played. `isOpen` is whether the line is still up.
  */
 export function createGeminiSession({
   callRecord,
@@ -271,6 +279,7 @@ export function createGeminiSession({
   onHangupRequested,
   onUpdate,
   onFinished,
+  transport = null,
   createWebSocket = (url) => new WebSocket(url),
 }) {
   callRecord.events = callRecord.events || [];
@@ -280,6 +289,64 @@ export function createGeminiSession({
   let twilioWs = null;
   let streamSid = null;
   let callSid = callRecord.callSid || null;
+  // One outbound path. Twilio's attachTwilio installs a transport that writes
+  // Media Stream JSON. createGeminiBridge passes the caller's callbacks.
+  let customTransport = null;
+  const transportHooks = {
+    sendAudio: null,
+    clear: null,
+    mark: null,
+    isOpen: null,
+  };
+
+  const installTransport = (t) => {
+    if (!t || typeof t.sendAudio !== 'function') {
+      throw new Error('transport.sendAudio(mulaw8kBase64) is required');
+    }
+    customTransport = t;
+    transportHooks.sendAudio = t.sendAudio;
+    transportHooks.clear = typeof t.clear === 'function' ? t.clear : null;
+    transportHooks.mark = typeof t.mark === 'function' ? t.mark : null;
+    transportHooks.isOpen = typeof t.isOpen === 'function' ? t.isOpen : null;
+  };
+
+  if (transport) installTransport(transport);
+
+  const twilioSocketOpen = () => Boolean(twilioWs && twilioWs.readyState === WebSocket.OPEN);
+
+  // Twilio socket open, or a callback transport after start() whose isOpen() is not false.
+  // False when nothing is attached yet (same as !twilioWs for hangup gates).
+  const transportSocketOpen = () => {
+    if (twilioWs) return twilioSocketOpen();
+    if (customTransport && streamSid) {
+      return transportHooks.isOpen ? transportHooks.isOpen() !== false : true;
+    }
+    return false;
+  };
+
+  // Reconnect is allowed before the line attaches, and while the line is still up.
+  const peerStillThere = () => {
+    if (twilioWs) return twilioSocketOpen();
+    if (customTransport && streamSid) return transportSocketOpen();
+    return true;
+  };
+
+  const lineOpen = () => Boolean(streamSid) && transportSocketOpen() && Boolean(transportHooks.sendAudio);
+
+  const emitAudio = (payload) => {
+    if (!payload || !lineOpen()) return;
+    transportHooks.sendAudio(payload);
+  };
+
+  const emitClear = () => {
+    if (!streamSid || !transportSocketOpen() || !transportHooks.clear) return;
+    transportHooks.clear();
+  };
+
+  const emitMark = (name) => {
+    if (!streamSid || !transportSocketOpen() || !transportHooks.mark) return;
+    transportHooks.mark(name);
+  };
   let geminiReady = false;
   let closed = false;
   let hangupPending = false;
@@ -609,7 +676,7 @@ export function createGeminiSession({
     notifyUpdate();
     if (decision.action === 'hangup') {
       reconnecting = false;
-      if (twilioWs && twilioWs.readyState === WebSocket.OPEN) hangupNow('gemini_unrecoverable');
+      if (transportSocketOpen()) hangupNow('gemini_unrecoverable');
       cleanup();
       return;
     }
@@ -656,7 +723,7 @@ export function createGeminiSession({
       } catch {}
     }
     if (hangingUp) {
-      if (!(twilioWs && twilioWs.readyState === WebSocket.OPEN)) cleanup();
+      if (!transportSocketOpen()) cleanup();
       return;
     }
     pendingMidSentence = cutOff;
@@ -770,7 +837,7 @@ export function createGeminiSession({
   const armPlaybackMark = () => {
     hangupIdleTimer = null;
     if (!hangupPending || hangupFired || closed) return;
-    if (!streamSid || !twilioWs || twilioWs.readyState !== WebSocket.OPEN) {
+    if (!streamSid || !transportSocketOpen() || !transportHooks.mark) {
       if (goodbyeHangupDelayMs <= 0) fireHangup();
       else hangupPadTimer = armTimer(fireHangup, goodbyeHangupDelayMs);
       return;
@@ -778,11 +845,7 @@ export function createGeminiSession({
     hangupMarkSeq += 1;
     const name = `pz-hangup-${hangupMarkSeq}`;
     hangupMarkWaiting = name;
-    sendToTwilio({
-      event: 'mark',
-      streamSid,
-      mark: { name },
-    });
+    emitMark(name);
     callRecord.events.push({
       time: new Date().toISOString(),
       type: 'hangup_wait_playback',
@@ -805,7 +868,7 @@ export function createGeminiSession({
   const sendTwilioClear = () => {
     if (!streamSid) return;
     invalidatePlaybackMarks();
-    sendToTwilio({ event: 'clear', streamSid });
+    emitClear();
   };
 
   const schedulePlaybackMark = () => {
@@ -968,7 +1031,7 @@ export function createGeminiSession({
     if (streamSid && !bargeMarkWaiting) {
       bargeMarkSeq += 1;
       bargeMarkWaiting = `pz-barge-${bargeMarkSeq}`;
-      sendToTwilio({ event: 'mark', streamSid, mark: { name: bargeMarkWaiting } });
+      emitMark(bargeMarkWaiting);
     }
     commitBargeClear('sentence');
   };
@@ -1534,11 +1597,7 @@ export function createGeminiSession({
               const rawPcm = Buffer.from(part.inlineData.data, 'base64');
               outboundRms = computePcm16Rms(rawPcm);
               outboundRmsAt = now();
-              sendToTwilio({
-                event: 'media',
-                streamSid,
-                media: { payload: mulawB64 },
-              });
+              emitAudio(mulawB64);
               const botFirstMs = now();
               lastBotAudioAtMs = botFirstMs;
               cancelGreet();
@@ -1616,7 +1675,7 @@ export function createGeminiSession({
                 sendTwilioClear();
                 const chunks = synthesizeDtmfMulawChunks(digits);
                 for (const payload of chunks) {
-                  sendToTwilio({ event: 'media', streamSid, media: { payload } });
+                  emitAudio(payload);
                 }
                 if (hangupPending && !hangupDeferMark) schedulePlaybackMark();
               }
@@ -1697,8 +1756,7 @@ export function createGeminiSession({
       reconnecting = false;
       const ours = Boolean(ws._localClose);
       if (!ours && code !== 1000) noteAbnormalGeminiClose(code, reasonStr);
-      const canTry =
-        !ours && !hangupPending && (!twilioWs || twilioWs.readyState === WebSocket.OPEN);
+      const canTry = !ours && !hangupPending && peerStillThere();
       if (canTry) {
         const mode = code === 1007 || code === 1011 || !resumptionHandle ? 'fresh' : 'resume';
         const decision = live.noteFailure('ws_close');
@@ -1728,8 +1786,8 @@ export function createGeminiSession({
       });
       notifyUpdate();
       // A buffered farewell already scheduled hangup. cleanup() would clear that timer.
-      if (hangupPending && twilioWs && twilioWs.readyState === WebSocket.OPEN) return;
-      if (!ours && !hangupPending && twilioWs && twilioWs.readyState === WebSocket.OPEN) {
+      if (hangupPending && transportSocketOpen()) return;
+      if (!ours && !hangupPending && transportSocketOpen()) {
         hangupNow('gemini_unrecoverable');
       }
       if (!ours) cleanup();
@@ -1768,10 +1826,76 @@ export function createGeminiSession({
   }, tickMs);
   if (typeof livenessTimer.unref === 'function') livenessTimer.unref();
 
+  // Caller audio after the empty-frame stat bump. Twilio media and pushPcm16k share this.
+  const ingestCallerPcm = (pcmBuf) => {
+    onCallerFrame(pcmBuf);
+    if (!geminiReady || toolCallInFlight) {
+      if (pendingPcmFrames.length >= maxPendingFrames) {
+        pendingPcmFrames.shift();
+      }
+      pendingPcmFrames.push(pcmBuf);
+      return;
+    }
+    pcmBatch.push(pcmBuf);
+    if (pcmBatch.length >= BATCH_FRAMES) {
+      sendPcmBatch(pcmBatch.splice(0, BATCH_FRAMES));
+    }
+  };
+
+  const pushMulaw8k = (base64Mulaw) => {
+    stats.mediaFramesIn++;
+    stats.lastMediaAt = new Date().toISOString();
+    const pcm16kB64 = twilioMulaw8kToGeminiPcm16k(base64Mulaw || '');
+    if (!pcm16kB64) return;
+    ingestCallerPcm(Buffer.from(pcm16kB64, 'base64'));
+  };
+
+  const pushPcm16k = (pcm16le) => {
+    const pcmBuf = Buffer.isBuffer(pcm16le) ? pcm16le : Buffer.from(pcm16le);
+    stats.mediaFramesIn++;
+    stats.lastMediaAt = new Date().toISOString();
+    if (pcmBuf.length < 2) return;
+    ingestCallerPcm(pcmBuf);
+  };
+
+  const start = ({ streamSid: nextSid, callSid: nextCallSid } = {}) => {
+    streamSid = nextSid;
+    callSid = nextCallSid || callSid;
+    callRecord.streamSid = streamSid;
+    callRecord.callSid = callSid;
+    callRecord.connectedAt = new Date().toISOString();
+    console.log(`[CALL ${callRecord.callId}] Twilio stream started (streamSid=${streamSid})`);
+    greetArmedAt = now();
+    live.noteConnect();
+    maybeScheduleSpeakFirst();
+  };
+
+  const stop = () => {
+    if (pcmBatch.length > 0 && geminiReady) {
+      sendPcmBatch(pcmBatch.splice(0, pcmBatch.length));
+    }
+    console.log(`[CALL ${callRecord.callId}] Twilio stream stopped`);
+    cleanup();
+  };
+
   const attachTwilio = (ws) => {
     twilioWs = ws;
+    installTransport({
+      sendAudio(payload) {
+        sendToTwilio({ event: 'media', streamSid, media: { payload } });
+      },
+      clear() {
+        sendToTwilio({ event: 'clear', streamSid });
+      },
+      mark(name) {
+        sendToTwilio({ event: 'mark', streamSid, mark: { name } });
+      },
+      isOpen() {
+        return twilioSocketOpen();
+      },
+    });
 
-    // Handle incoming Twilio Media Stream events
+    // Twilio Media Stream events. Same ingest the callback transport uses.
     ws.on('message', (raw) => {
       let msg;
       try {
@@ -1781,41 +1905,13 @@ export function createGeminiSession({
       }
 
       if (msg.event === 'start') {
-        streamSid = msg.start?.streamSid;
-        callSid = msg.start?.callSid || callSid;
-        callRecord.streamSid = streamSid;
-        callRecord.callSid = callSid;
-        callRecord.connectedAt = new Date().toISOString();
-        console.log(`[CALL ${callRecord.callId}] Twilio stream started (streamSid=${streamSid})`);
-        greetArmedAt = now();
-        live.noteConnect();
-        maybeScheduleSpeakFirst();
+        start({ streamSid: msg.start?.streamSid, callSid: msg.start?.callSid });
       } else if (msg.event === 'media') {
-        stats.mediaFramesIn++;
-        stats.lastMediaAt = new Date().toISOString();
-        const pcm16kB64 = twilioMulaw8kToGeminiPcm16k(msg.media?.payload || '');
-        if (!pcm16kB64) return;
-        const pcmBuf = Buffer.from(pcm16kB64, 'base64');
-        onCallerFrame(pcmBuf);
-        if (!geminiReady || toolCallInFlight) {
-          if (pendingPcmFrames.length >= maxPendingFrames) {
-            pendingPcmFrames.shift();
-          }
-          pendingPcmFrames.push(pcmBuf);
-          return;
-        }
-        pcmBatch.push(pcmBuf);
-        if (pcmBatch.length >= BATCH_FRAMES) {
-          sendPcmBatch(pcmBatch.splice(0, BATCH_FRAMES));
-        }
+        pushMulaw8k(msg.media?.payload || '');
       } else if (msg.event === 'mark') {
         onPlaybackMark(msg.mark?.name);
       } else if (msg.event === 'stop') {
-        if (pcmBatch.length > 0 && geminiReady) {
-          sendPcmBatch(pcmBatch.splice(0, pcmBatch.length));
-        }
-        console.log(`[CALL ${callRecord.callId}] Twilio stream stopped`);
-        cleanup();
+        stop();
       }
     });
 
@@ -1831,6 +1927,11 @@ export function createGeminiSession({
 
   return {
     attachTwilio,
+    start,
+    stop,
+    pushMulaw8k,
+    pushPcm16k,
+    markPlayed: onPlaybackMark,
     close: cleanup,
     isReady: () => geminiReady,
   };
@@ -1843,4 +1944,21 @@ export function attachGeminiBridge({ twilioWs, ...rest }) {
   const session = createGeminiSession(rest);
   session.attachTwilio(twilioWs);
   return session;
+}
+
+/**
+ * Gemini Live session with audio in/out callbacks. Same session `src/call.js` uses.
+ * `transport.sendAudio(mulaw8kBase64)` plays bot audio and DTMF. Push caller audio
+ * with `pushMulaw8k` (8 kHz mu-law) or `pushPcm16k` (16 kHz PCM16 LE). Call `start`
+ * when the line is up (`streamSid` any id) and `stop` when it drops. Echo playback
+ * marks with `markPlayed(name)`.
+ *
+ * @param {object} opts `createGeminiSession` options, plus `transport`
+ * @param {{ sendAudio: (mulaw8kBase64: string) => void, clear?: () => void, mark?: (name: string) => void, isOpen?: () => boolean }} opts.transport
+ */
+export function createGeminiBridge(opts) {
+  if (!opts?.transport || typeof opts.transport.sendAudio !== 'function') {
+    throw new Error('createGeminiBridge requires transport.sendAudio(mulaw8kBase64)');
+  }
+  return createGeminiSession(opts);
 }

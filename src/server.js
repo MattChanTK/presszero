@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { attachGeminiBridge, createGeminiSession } from './gemini_bridge.js';
+import { attachGeminiBridge, createGeminiSession } from 'presszero/gemini-bridge';
 import { DEFAULT_GEMINI_LANGUAGE, DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_VOICE, DEFAULT_PORT } from './config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
