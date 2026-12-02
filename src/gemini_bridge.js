@@ -9,9 +9,51 @@ const GEMINI_LIVE_WS_URL =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 
 /**
+ * Format recent transcript turns into a compact text block for seeding a fresh
+ * Gemini Live session after an unexpected 1007/1011 drop.
+ */
+export function formatTranscriptForResume(transcript = [], maxTurns = 20) {
+  if (!Array.isArray(transcript) || transcript.length === 0) return '';
+  return transcript
+    .slice(-maxTurns)
+    .map((t) => {
+      if (t.type === 'hold_music') return '- (Hold music)';
+      const who = t.speaker === 'ai' ? 'AI' : 'Them';
+      return `- ${who}: ${t.text}`;
+    })
+    .join('\n');
+}
+
+/**
+ * Detect whether a completed AI turn ends with a clear farewell (and not a question),
+ * used as a fallback hangup trigger when the model says goodbye without calling `end_call`.
+ */
+export function isFarewellText(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed || trimmed.endsWith('?')) return false;
+  return /\b(goodbye|good bye|bye now|bye|talk later|have a (great|good|nice) (day|evening|night)|ending the call)\b[.!]*$/i.test(
+    trimmed
+  );
+}
+
+/**
+ * Compute RMS amplitude of a 16-bit signed little-endian PCM buffer.
+ */
+export function computePcm16Rms(pcmBuf) {
+  if (!pcmBuf || pcmBuf.length < 2) return 0;
+  const sampleCount = Math.floor(pcmBuf.length / 2);
+  let sumSq = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = pcmBuf.readInt16LE(i * 2);
+    sumSq += sample * sample;
+  }
+  return Math.sqrt(sumSq / sampleCount);
+}
+
+/**
  * Build the default system prompt wrapping the user's call goal and context.
  */
-export function buildSystemPrompt({ goal, context, callerName = 'the caller' }) {
+export function buildSystemPrompt({ goal, context, callerName = 'the caller', resumeTranscript = '' }) {
   return [
     `You are a polite, concise, natural-sounding AI assistant making a phone call on behalf of ${callerName}.`,
     '',
@@ -29,7 +71,10 @@ export function buildSystemPrompt({ goal, context, callerName = 'the caller' }) 
     '- ONLY share personal details that the rep explicitly asks for. Never volunteer extra info.',
     '- NEVER share Social Security Numbers, bank/credit card numbers, or authorize binding/purchasing any policy or service.',
     `- If the rep asks for information you do not have or asks to bind/pay, politely say you will confirm with ${callerName} and follow up later.`,
-    '- Once you have all the requested numbers/answers (or hit a dead end), thank the rep politely, say goodbye, and call the `end_call` tool with a clear summary of everything learned.',
+    '- Once you have all the requested numbers/answers (or hit a dead end), thank the rep politely, say goodbye, and IMMEDIATELY call the `end_call` tool with a clear summary of everything learned.',
+    resumeTranscript
+      ? `\n## Conversation So Far (Reconnected — continue naturally, do NOT re-introduce yourself)\n${resumeTranscript}`
+      : '',
   ].join('\n');
 }
 
@@ -54,34 +99,70 @@ export function classifyNonSpeech(text) {
 }
 
 /**
- * Bridge an active Twilio Media Stream WebSocket to a Gemini Live API session.
+ * Create a Gemini Live API session that can be pre-connected before Twilio
+ * answers, then attached to a Twilio Media Stream WebSocket via `attachTwilio(ws)`.
  */
-export function attachGeminiBridge({
-  twilioWs,
+export function createGeminiSession({
   callRecord,
   apiKey,
   model,
   voice,
+  thinkingBudget = Number(process.env.GEMINI_THINKING_BUDGET ?? -1),
+  speakFirstDelayMs = 500,
+  deafWatchdogMs = 8000,
+  speechRmsThreshold = 350,
+  goodbyeHangupDelayMs = 2000,
   onHangupRequested,
   onUpdate,
   onFinished,
   createWebSocket = (url) => new WebSocket(url),
 }) {
+  callRecord.events = callRecord.events || [];
+  callRecord.errors = callRecord.errors || [];
+  callRecord.transcript = callRecord.transcript || [];
+
+  let twilioWs = null;
   let streamSid = null;
   let callSid = callRecord.callSid || null;
   let geminiReady = false;
   let closed = false;
   let hangupPending = false;
+  let hangupTimer = null;
   let geminiWs = null;
+  let pendingGeminiWs = null;
   let resumptionHandle = null;
   let reconnecting = false;
-  let reconnectAttempts = 0;
-  const MAX_RECONNECT_ATTEMPTS = 5;
+  let totalReconnects = 0;
+  const MAX_TOTAL_RECONNECTS = 8;
+
+  // 100ms audio batching (5 x 20ms Twilio frames) + pre-ready buffering (capped at 4s = 200 frames)
+  const BATCH_FRAMES = 5;
+  const MAX_PENDING_FRAMES = 200;
+  let pcmBatch = [];
+  let pendingPcmFrames = [];
+  let toolCallInFlight = false;
+  let speakFirstTimer = null;
+  let speakFirstTriggered = false;
+  let sawAnyTurnActivity = false;
+  let activeSpeechSinceMs = null;
+  let lastServerActivityMs = 0;
+  let watchdogTimer = null;
 
   // Track streaming transcript buffers per turn
   let currentSpeaker = null;
   let currentText = '';
   let currentOtherSpeakerName = null;
+
+  const stats = (callRecord.stats = callRecord.stats || {
+    mediaFramesIn: 0,
+    audioBatchesSent: 0,
+    serverContentCount: 0,
+    inputTranscriptionCount: 0,
+    lastMediaAt: null,
+    lastAudioSentAt: null,
+    lastServerContentAt: null,
+    lastInputTranscriptionAt: null,
+  });
 
   const notifyUpdate = () => {
     if (onUpdate) {
@@ -132,6 +213,13 @@ export function attachGeminiBridge({
               : 'THEM';
         console.log(`[${label}] ${entry.text}`);
         notifyUpdate();
+        if (currentSpeaker === 'ai' && !hangupPending && isFarewellText(entry.text)) {
+          scheduleHangup({
+            reason: 'ai_goodbye',
+            summary: callRecord.summary || '',
+            source: 'farewell_fallback',
+          });
+        }
       }
     }
     currentSpeaker = null;
@@ -150,37 +238,185 @@ export function attachGeminiBridge({
   const wsUrl = `${GEMINI_LIVE_WS_URL}?key=${encodeURIComponent(apiKey)}`;
 
   const sendToTwilio = (obj) => {
-    if (twilioWs.readyState === WebSocket.OPEN) {
+    if (twilioWs && twilioWs.readyState === WebSocket.OPEN) {
       twilioWs.send(JSON.stringify(obj));
     }
   };
 
+  const sendOnWs = (targetWs, obj) => {
+    if (targetWs && targetWs.readyState === WebSocket.OPEN) {
+      targetWs.send(JSON.stringify(obj));
+    }
+  };
+
   const sendToGemini = (obj) => {
-    if (geminiWs && geminiWs.readyState === WebSocket.OPEN) {
-      geminiWs.send(JSON.stringify(obj));
+    sendOnWs(geminiWs, obj);
+  };
+
+  const sendPcmBatch = (frames) => {
+    if (!frames.length) return;
+    const combined = Buffer.concat(frames);
+    stats.audioBatchesSent++;
+    stats.lastAudioSentAt = new Date().toISOString();
+    sendToGemini({
+      realtimeInput: {
+        audio: {
+          mimeType: 'audio/pcm;rate=16000',
+          data: combined.toString('base64'),
+        },
+      },
+    });
+  };
+
+  const flushPendingAudio = () => {
+    if (!geminiReady || toolCallInFlight || pendingPcmFrames.length === 0) return;
+    while (pendingPcmFrames.length >= BATCH_FRAMES) {
+      sendPcmBatch(pendingPcmFrames.splice(0, BATCH_FRAMES));
+    }
+    if (pendingPcmFrames.length > 0) {
+      sendPcmBatch(pendingPcmFrames.splice(0, pendingPcmFrames.length));
+    }
+  };
+
+  const cancelSpeakFirst = () => {
+    if (speakFirstTimer) {
+      clearTimeout(speakFirstTimer);
+      speakFirstTimer = null;
+    }
+  };
+
+  const maybeScheduleSpeakFirst = () => {
+    if (
+      closed ||
+      speakFirstTriggered ||
+      sawAnyTurnActivity ||
+      speakFirstTimer ||
+      totalReconnects > 0 ||
+      callRecord.transcript.length > 0
+    ) {
+      return;
+    }
+    if (!geminiReady || !streamSid) return;
+    const trigger = () => {
+      speakFirstTimer = null;
+      if (closed || speakFirstTriggered || sawAnyTurnActivity || !geminiReady || !streamSid) return;
+      speakFirstTriggered = true;
+      sendToGemini({
+        clientContent: {
+          turns: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: 'The call just connected. Greet the person briefly and state why you are calling.',
+                },
+              ],
+            },
+          ],
+          turnComplete: true,
+        },
+      });
+    };
+    if (speakFirstDelayMs <= 0) {
+      trigger();
+    } else {
+      speakFirstTimer = setTimeout(trigger, speakFirstDelayMs);
+    }
+  };
+
+  const cancelHangup = (cancelReason) => {
+    if (!hangupTimer) return;
+    clearTimeout(hangupTimer);
+    hangupTimer = null;
+    hangupPending = false;
+    callRecord.events.push({
+      time: new Date().toISOString(),
+      type: 'hangup_cancelled',
+      reason: cancelReason,
+    });
+    notifyUpdate();
+  };
+
+  const scheduleHangup = ({ reason, summary, source }) => {
+    if (closed) return;
+    if (hangupTimer) {
+      clearTimeout(hangupTimer);
+      hangupTimer = null;
+    }
+    hangupPending = true;
+    if (reason && (source === 'end_call' || !callRecord.endReason)) {
+      callRecord.endReason = reason;
+    }
+    if (summary && (source === 'end_call' || !callRecord.summary)) {
+      callRecord.summary = summary;
+    }
+    if (source === 'farewell_fallback') {
+      callRecord.events.push({
+        time: new Date().toISOString(),
+        type: 'farewell_hangup_scheduled',
+        reason,
+      });
+      notifyUpdate();
+    }
+    const fireHangup = () => {
+      hangupTimer = null;
+      if (closed) return;
+      if (onHangupRequested) onHangupRequested(callSid);
+    };
+    if (goodbyeHangupDelayMs <= 0) {
+      fireHangup();
+    } else {
+      hangupTimer = setTimeout(fireHangup, goodbyeHangupDelayMs);
     }
   };
 
   const cleanup = () => {
     if (closed) return;
     closed = true;
+    cancelSpeakFirst();
+    if (hangupTimer) {
+      clearTimeout(hangupTimer);
+      hangupTimer = null;
+    }
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    pcmBatch = [];
+    pendingPcmFrames = [];
     flushTurn();
     callRecord.endedAt = new Date().toISOString();
-    if (geminiWs && (geminiWs.readyState === WebSocket.OPEN || geminiWs.readyState === WebSocket.CONNECTING)) {
-      geminiWs.close();
+    const active = geminiWs;
+    const pending = pendingGeminiWs;
+    geminiWs = null;
+    pendingGeminiWs = null;
+    for (const sock of [active, pending]) {
+      if (sock && (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING)) {
+        try {
+          sock.close();
+        } catch {}
+      }
     }
     if (onFinished) onFinished(callRecord);
   };
 
-  function connectGemini(isResume = false) {
+  function connectGemini({ mode = 'initial', replaceOnReady = false } = {}) {
     if (closed) return;
-    geminiReady = false;
+    if (!replaceOnReady) {
+      geminiReady = false;
+    }
     const ws = createWebSocket(wsUrl);
-    geminiWs = ws;
+    if (replaceOnReady) {
+      pendingGeminiWs = ws;
+    } else {
+      geminiWs = ws;
+    }
 
     ws.on('open', () => {
-      reconnecting = false;
+      if (closed) return;
       const modelPath = model.startsWith('models/') ? model : `models/${model}`;
+      const isResume = mode === 'resume' && Boolean(resumptionHandle);
+      const resumeTranscript = mode === 'fresh' ? formatTranscriptForResume(callRecord.transcript) : '';
       const setupMsg = {
         setup: {
           model: modelPath,
@@ -193,6 +429,7 @@ export function attachGeminiBridge({
                 },
               },
             },
+            ...(Number.isFinite(thinkingBudget) ? { thinkingConfig: { thinkingBudget } } : {}),
           },
           realtimeInputConfig: {
             automaticActivityDetection: {
@@ -208,7 +445,7 @@ export function attachGeminiBridge({
           contextWindowCompression: {
             slidingWindow: {},
           },
-          sessionResumption: isResume && resumptionHandle ? { handle: resumptionHandle } : {},
+          sessionResumption: isResume ? { handle: resumptionHandle } : {},
           systemInstruction: {
             parts: [
               {
@@ -216,6 +453,7 @@ export function attachGeminiBridge({
                   goal: callRecord.goal,
                   context: callRecord.context,
                   callerName: callRecord.callerName,
+                  resumeTranscript,
                 }),
               },
             ],
@@ -277,10 +515,11 @@ export function attachGeminiBridge({
           ],
         },
       };
-      sendToGemini(setupMsg);
+      sendOnWs(ws, setupMsg);
     });
 
     ws.on('message', async (raw) => {
+      if (ws !== geminiWs && ws !== pendingGeminiWs) return;
       let msg;
       try {
         msg = JSON.parse(raw.toString());
@@ -289,10 +528,29 @@ export function attachGeminiBridge({
       }
 
       if (msg.setupComplete) {
-        geminiReady = true;
-        reconnectAttempts = 0;
-        const mode = isResume ? 'resumed' : 'ready';
-        console.log(`[CALL ${callRecord.callId}] Gemini Live session ${mode} (${model}, voice=${voice})`);
+        lastServerActivityMs = Date.now();
+        activeSpeechSinceMs = null;
+        if (replaceOnReady && ws === pendingGeminiWs) {
+          const oldWs = geminiWs;
+          geminiWs = ws;
+          pendingGeminiWs = null;
+          geminiReady = true;
+          reconnecting = false;
+          console.log(`[CALL ${callRecord.callId}] Gemini Live session handed off (${model}, voice=${voice})`);
+          flushPendingAudio();
+          if (oldWs && (oldWs.readyState === WebSocket.OPEN || oldWs.readyState === WebSocket.CONNECTING)) {
+            try {
+              oldWs.close(1000, 'goAway_handoff');
+            } catch {}
+          }
+        } else {
+          geminiReady = true;
+          reconnecting = false;
+          const label = mode === 'fresh' ? 'reconnected_fresh' : mode === 'resume' ? 'resumed' : 'ready';
+          console.log(`[CALL ${callRecord.callId}] Gemini Live session ${label} (${model}, voice=${voice})`);
+          flushPendingAudio();
+          maybeScheduleSpeakFirst();
+        }
         return;
       }
 
@@ -305,21 +563,17 @@ export function attachGeminiBridge({
 
       if (msg.goAway) {
         console.log(
-          `[CALL ${callRecord.callId}] Gemini sent goAway (timeLeft=${msg.goAway.timeLeft || 'soon'}) — reconnecting with session resumption...`
+          `[CALL ${callRecord.callId}] Gemini sent goAway (timeLeft=${msg.goAway.timeLeft || 'soon'}) — opening zero-gap replacement...`
         );
         callRecord.events.push({
           time: new Date().toISOString(),
           type: 'gemini_go_away',
           timeLeft: msg.goAway.timeLeft || null,
         });
-        if (!reconnecting && !closed && !hangupPending && resumptionHandle && reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+        if (!reconnecting && !closed && !hangupPending && resumptionHandle && totalReconnects < MAX_TOTAL_RECONNECTS) {
           reconnecting = true;
-          reconnectAttempts++;
-          const oldWs = ws;
-          connectGemini(true);
-          try {
-            oldWs.close();
-          } catch {}
+          totalReconnects++;
+          connectGemini({ mode: 'resume', replaceOnReady: true });
         }
         return;
       }
@@ -327,7 +581,16 @@ export function attachGeminiBridge({
       // Handle audio & transcripts from Gemini
       const sc = msg.serverContent;
       if (sc) {
+        lastServerActivityMs = Date.now();
+        activeSpeechSinceMs = null;
+        stats.serverContentCount++;
+        stats.lastServerContentAt = new Date().toISOString();
+        if (sc.inputTranscription?.text || sc.outputTranscription?.text || sc.modelTurn?.parts?.length) {
+          sawAnyTurnActivity = true;
+          cancelSpeakFirst();
+        }
         if (sc.interrupted) {
+          cancelHangup('interrupted');
           // User/rep interrupted the AI — immediately clear Twilio's outbound audio queue
           if (streamSid) {
             sendToTwilio({ event: 'clear', streamSid });
@@ -336,6 +599,11 @@ export function attachGeminiBridge({
         }
 
         if (sc.inputTranscription?.text) {
+          stats.inputTranscriptionCount++;
+          stats.lastInputTranscriptionAt = stats.lastServerContentAt;
+          if (hangupTimer && classifyNonSpeech(sc.inputTranscription.text) !== 'silence') {
+            cancelHangup('user_spoke');
+          }
           appendTranscript('them', sc.inputTranscription.text);
         }
         if (sc.outputTranscription?.text) {
@@ -361,72 +629,75 @@ export function attachGeminiBridge({
         }
       }
 
-      // Handle function calls (send_dtmf, end_call)
+      // Handle function calls (send_dtmf, set_speaker_name, end_call)
       if (msg.toolCall?.functionCalls?.length) {
-        const responses = [];
-        for (const fn of msg.toolCall.functionCalls) {
-          if (fn.name === 'send_dtmf') {
-            const digits = fn.args?.digits || '';
-            console.log(`[TOOL] send_dtmf("${digits}")`);
-            callRecord.events.push({ time: new Date().toISOString(), type: 'dtmf', digits });
-            notifyUpdate();
-            if (streamSid && digits) {
-              // Clear any queued AI speech, then stream in-band DTMF tones
-              sendToTwilio({ event: 'clear', streamSid });
-              const chunks = synthesizeDtmfMulawChunks(digits);
-              for (const payload of chunks) {
-                sendToTwilio({ event: 'media', streamSid, media: { payload } });
-              }
-            }
-            responses.push({
-              id: fn.id,
-              name: fn.name,
-              response: { result: `Sent DTMF digits: ${digits}` },
-            });
-          } else if (fn.name === 'set_speaker_name') {
-            const name = String(fn.args?.name || '').trim();
-            if (name) {
-              currentOtherSpeakerName = name;
-              console.log(`[TOOL] set_speaker_name("${name}")`);
-              callRecord.events.push({ time: new Date().toISOString(), type: 'speaker_name', name });
-              // Backfill the immediately preceding unlabeled "them" turn (typically their intro)
-              const prev = callRecord.transcript[callRecord.transcript.length - 1];
-              if (prev && prev.speaker === 'them' && !prev.speakerName) {
-                prev.speakerName = name;
-              }
+        lastServerActivityMs = Date.now();
+        activeSpeechSinceMs = null;
+        toolCallInFlight = true;
+        try {
+          const responses = [];
+          for (const fn of msg.toolCall.functionCalls) {
+            if (fn.name === 'send_dtmf') {
+              const digits = fn.args?.digits || '';
+              console.log(`[TOOL] send_dtmf("${digits}")`);
+              callRecord.events.push({ time: new Date().toISOString(), type: 'dtmf', digits });
               notifyUpdate();
+              if (streamSid && digits) {
+                // Clear any queued AI speech, then stream in-band DTMF tones
+                sendToTwilio({ event: 'clear', streamSid });
+                const chunks = synthesizeDtmfMulawChunks(digits);
+                for (const payload of chunks) {
+                  sendToTwilio({ event: 'media', streamSid, media: { payload } });
+                }
+              }
+              responses.push({
+                id: fn.id,
+                name: fn.name,
+                response: { result: `Sent DTMF digits: ${digits}` },
+              });
+            } else if (fn.name === 'set_speaker_name') {
+              const name = String(fn.args?.name || '').trim();
+              if (name) {
+                currentOtherSpeakerName = name;
+                console.log(`[TOOL] set_speaker_name("${name}")`);
+                callRecord.events.push({ time: new Date().toISOString(), type: 'speaker_name', name });
+                // Backfill the immediately preceding unlabeled "them" turn (typically their intro)
+                const prev = callRecord.transcript[callRecord.transcript.length - 1];
+                if (prev && prev.speaker === 'them' && !prev.speakerName) {
+                  prev.speakerName = name;
+                }
+                notifyUpdate();
+              }
+              responses.push({
+                id: fn.id,
+                name: fn.name,
+                response: { result: `Speaker labeled as: ${name || 'unknown'}` },
+              });
+            } else if (fn.name === 'end_call') {
+              const reason = fn.args?.reason || 'completed';
+              const summary = fn.args?.summary || '';
+              console.log(`[TOOL] end_call(reason="${reason}")`);
+              callRecord.events.push({ time: new Date().toISOString(), type: 'end_call', reason, summary });
+              notifyUpdate();
+              responses.push({
+                id: fn.id,
+                name: fn.name,
+                response: { result: 'Ending call now.' },
+              });
+              scheduleHangup({ reason, summary, source: 'end_call' });
+            } else {
+              responses.push({
+                id: fn.id,
+                name: fn.name,
+                response: { error: `Unknown tool: ${fn.name}` },
+              });
             }
-            responses.push({
-              id: fn.id,
-              name: fn.name,
-              response: { result: `Speaker labeled as: ${name || 'unknown'}` },
-            });
-          } else if (fn.name === 'end_call') {
-            const reason = fn.args?.reason || 'completed';
-            const summary = fn.args?.summary || '';
-            console.log(`[TOOL] end_call(reason="${reason}")`);
-            hangupPending = true;
-            callRecord.endReason = reason;
-            callRecord.summary = summary;
-            callRecord.events.push({ time: new Date().toISOString(), type: 'end_call', reason, summary });
-            responses.push({
-              id: fn.id,
-              name: fn.name,
-              response: { result: 'Ending call now.' },
-            });
-            // Give 1.5s for any final goodbye audio to play out, then hang up
-            setTimeout(() => {
-              if (onHangupRequested) onHangupRequested(callSid);
-            }, 1500);
-          } else {
-            responses.push({
-              id: fn.id,
-              name: fn.name,
-              response: { error: `Unknown tool: ${fn.name}` },
-            });
           }
+          sendOnWs(ws, { toolResponse: { functionResponses: responses } });
+        } finally {
+          toolCallInFlight = false;
+          flushPendingAudio();
         }
-        sendToGemini({ toolResponse: { functionResponses: responses } });
       }
     });
 
@@ -436,74 +707,178 @@ export function attachGeminiBridge({
     });
 
     ws.on('close', (code, reason) => {
-      const reasonStr = reason.toString();
+      const reasonStr = reason ? reason.toString() : '';
       console.log(`[CALL ${callRecord.callId}] Gemini WS closed (${code} ${reasonStr})`);
-      // If we already replaced this socket via proactive goAway reconnect, ignore its close
+      if (replaceOnReady && ws === pendingGeminiWs) {
+        pendingGeminiWs = null;
+        reconnecting = false;
+        callRecord.events.push({
+          time: new Date().toISOString(),
+          type: 'gemini_ws_close',
+          code,
+          reason: reasonStr,
+          recovery: 'standby_aborted',
+        });
+        return;
+      }
+      // If we already replaced or retired this socket, ignore its close
       if (ws !== geminiWs) return;
-      // Attempt transparent session resumption if Twilio is still live and we didn't ask to hang up
-      if (
+      geminiReady = false;
+      reconnecting = false;
+      const canReconnect =
         !closed &&
         !hangupPending &&
-        twilioWs.readyState === WebSocket.OPEN &&
-        resumptionHandle &&
-        reconnectAttempts < MAX_RECONNECT_ATTEMPTS
-      ) {
-        reconnectAttempts++;
+        (!twilioWs || twilioWs.readyState === WebSocket.OPEN) &&
+        totalReconnects < MAX_TOTAL_RECONNECTS;
+      const recovery = !canReconnect
+        ? 'none'
+        : code === 1007 || code === 1011 || !resumptionHandle
+          ? 'fresh'
+          : 'resume';
+
+      callRecord.events.push({
+        time: new Date().toISOString(),
+        type: 'gemini_ws_close',
+        code,
+        reason: reasonStr,
+        recovery,
+      });
+      notifyUpdate();
+
+      if (recovery === 'fresh') {
+        resumptionHandle = null;
+        totalReconnects++;
         console.log(
-          `[CALL ${callRecord.callId}] Reconnecting Gemini Live session (attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`
+          `[CALL ${callRecord.callId}] Opening fresh Gemini Live session with transcript context (reconnect ${totalReconnects}/${MAX_TOTAL_RECONNECTS})...`
         );
-        connectGemini(true);
+        connectGemini({ mode: 'fresh' });
+        return;
+      }
+      if (recovery === 'resume') {
+        totalReconnects++;
+        console.log(
+          `[CALL ${callRecord.callId}] Resuming Gemini Live session (reconnect ${totalReconnects}/${MAX_TOTAL_RECONNECTS})...`
+        );
+        connectGemini({ mode: 'resume' });
         return;
       }
       cleanup();
     });
   }
 
-  connectGemini(false);
+  connectGemini({ mode: 'initial' });
 
-  // Handle incoming Twilio Media Stream events
-  twilioWs.on('message', (raw) => {
-    let msg;
-    try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      return;
-    }
+  if (deafWatchdogMs > 0) {
+    const checkPeriodMs = Math.min(1000, Math.max(20, Math.floor(deafWatchdogMs / 4)));
+    watchdogTimer = setInterval(() => {
+      if (closed || hangupPending || reconnecting || !geminiReady) return;
+      if (activeSpeechSinceMs === null || lastServerActivityMs >= activeSpeechSinceMs) return;
+      const silentMs = Date.now() - activeSpeechSinceMs;
+      if (silentMs < deafWatchdogMs) return;
 
-    if (msg.event === 'start') {
-      streamSid = msg.start?.streamSid;
-      callSid = msg.start?.callSid || callSid;
-      callRecord.streamSid = streamSid;
-      callRecord.callSid = callSid;
-      callRecord.connectedAt = new Date().toISOString();
-      console.log(`[CALL ${callRecord.callId}] Twilio stream started (streamSid=${streamSid})`);
-    } else if (msg.event === 'media') {
-      if (!geminiReady) return;
-      const pcm16kB64 = twilioMulaw8kToGeminiPcm16k(msg.media?.payload || '');
-      if (pcm16kB64) {
-        sendToGemini({
-          realtimeInput: {
-            mediaChunks: [
-              {
-                mimeType: 'audio/pcm;rate=16000',
-                data: pcm16kB64,
-              },
-            ],
-          },
-        });
+      console.warn(
+        `[CALL ${callRecord.callId}] Deaf-session watchdog triggered (${silentMs}ms active speech with no Gemini response) — opening fresh session...`
+      );
+      callRecord.events.push({
+        time: new Date().toISOString(),
+        type: 'gemini_deaf_watchdog',
+        silentMs,
+      });
+      notifyUpdate();
+
+      activeSpeechSinceMs = null;
+      resumptionHandle = null;
+      geminiReady = false;
+      const zombieWs = geminiWs;
+      geminiWs = null;
+      if (zombieWs) {
+        try {
+          zombieWs.close(1000, 'deaf_watchdog');
+        } catch {}
       }
-    } else if (msg.event === 'stop') {
-      console.log(`[CALL ${callRecord.callId}] Twilio stream stopped`);
-      cleanup();
+      if (totalReconnects < MAX_TOTAL_RECONNECTS && (!twilioWs || twilioWs.readyState === WebSocket.OPEN)) {
+        totalReconnects++;
+        connectGemini({ mode: 'fresh' });
+      } else {
+        cleanup();
+      }
+    }, checkPeriodMs);
+    if (typeof watchdogTimer.unref === 'function') {
+      watchdogTimer.unref();
     }
-  });
+  }
 
-  twilioWs.on('close', () => {
-    cleanup();
-  });
+  const attachTwilio = (ws) => {
+    twilioWs = ws;
 
-  twilioWs.on('error', (err) => {
-    console.error(`[CALL ${callRecord.callId}] Twilio WS error:`, err.message);
-    callRecord.errors.push({ time: new Date().toISOString(), source: 'twilio', message: err.message });
-  });
+    // Handle incoming Twilio Media Stream events
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+
+      if (msg.event === 'start') {
+        streamSid = msg.start?.streamSid;
+        callSid = msg.start?.callSid || callSid;
+        callRecord.streamSid = streamSid;
+        callRecord.callSid = callSid;
+        callRecord.connectedAt = new Date().toISOString();
+        console.log(`[CALL ${callRecord.callId}] Twilio stream started (streamSid=${streamSid})`);
+        maybeScheduleSpeakFirst();
+      } else if (msg.event === 'media') {
+        stats.mediaFramesIn++;
+        stats.lastMediaAt = new Date().toISOString();
+        const pcm16kB64 = twilioMulaw8kToGeminiPcm16k(msg.media?.payload || '');
+        if (!pcm16kB64) return;
+        const pcmBuf = Buffer.from(pcm16kB64, 'base64');
+        if (!geminiReady || toolCallInFlight) {
+          if (pendingPcmFrames.length >= MAX_PENDING_FRAMES) {
+            pendingPcmFrames.shift();
+          }
+          pendingPcmFrames.push(pcmBuf);
+          return;
+        }
+        if (activeSpeechSinceMs === null && computePcm16Rms(pcmBuf) >= speechRmsThreshold) {
+          activeSpeechSinceMs = Date.now();
+        }
+        pcmBatch.push(pcmBuf);
+        if (pcmBatch.length >= BATCH_FRAMES) {
+          sendPcmBatch(pcmBatch.splice(0, BATCH_FRAMES));
+        }
+      } else if (msg.event === 'stop') {
+        if (pcmBatch.length > 0 && geminiReady) {
+          sendPcmBatch(pcmBatch.splice(0, pcmBatch.length));
+        }
+        console.log(`[CALL ${callRecord.callId}] Twilio stream stopped`);
+        cleanup();
+      }
+    });
+
+    ws.on('close', () => {
+      cleanup();
+    });
+
+    ws.on('error', (err) => {
+      console.error(`[CALL ${callRecord.callId}] Twilio WS error:`, err.message);
+      callRecord.errors.push({ time: new Date().toISOString(), source: 'twilio', message: err.message });
+    });
+  };
+
+  return {
+    attachTwilio,
+    close: cleanup,
+    isReady: () => geminiReady,
+  };
+}
+
+/**
+ * Bridge an active Twilio Media Stream WebSocket to a Gemini Live API session.
+ */
+export function attachGeminiBridge({ twilioWs, ...rest }) {
+  const session = createGeminiSession(rest);
+  session.attachTwilio(twilioWs);
+  return session;
 }
