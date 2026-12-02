@@ -169,7 +169,7 @@ async function main() {
   const twilioSid = process.env.TWILIO_ACCOUNT_SID;
   const twilioToken = process.env.TWILIO_AUTH_TOKEN;
   const twilioFrom = process.env.TWILIO_FROM_NUMBER;
-  const model = args.model || process.env.GEMINI_LIVE_MODEL || 'gemini-2.5-flash-native-audio-latest';
+  const model = args.model || process.env.GEMINI_LIVE_MODEL || 'gemini-3.8-live';
   const voice = args.voice || process.env.GEMINI_VOICE || 'Charon';
   const port = Number(process.env.PORT || 8787);
   const maxMinutes = Number(args['max-minutes'] || 30);

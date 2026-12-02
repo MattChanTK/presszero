@@ -2,6 +2,10 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 Switch default model to gemini-3.8-live
+- Switched default Gemini Live model from `gemini-2.5-flash-native-audio-latest` to stable GA `gemini-3.8-live` in `src/call.js`, `src/server.js`, `.env.example`, and `README.md` after a Gemini-only smoke test (`gemini-3.8-live`: `434ms` setup, 4 turns, `audio/pcm;rate=24000`, `end_call` invoked, zero `1007`).
+- Added `buildThinkingConfig(model, thinkingBudget, thinkingLevel)` in `src/gemini_bridge.js` so `gemini-3*` models omit `thinkingBudget` (optionally accepting `GEMINI_THINKING_LEVEL`) while `gemini-2.5*` models keep `thinkingBudget`; added unit tests in `src/test_gemini_bridge.js`.
+
 ## 2026-12-02 Grace after a clean goodbye
 - `end_call` held the playback mark until post-tool audio arrived. The normal sequence is goodbye audio, then `end_call`, then an empty `turnComplete` and nothing else (`fb256ec84b08`: tool at 01:59:08.483, last server content 08.723). `releaseHangupMarkHold` never ran, so the line sat until `hangup_playback_cap` (15s). A grace of `reconnectApologyThresholdMs` (4000, or p95+1000) now starts at `end_call`, including when no later `turnComplete` arrives. An empty post-tool `turnComplete` starts it if it is not already running. Audio inside the grace keeps the current wait for that turn. Otherwise the mark arms and covers the goodbye already in Twilio's queue.
 

@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
 import {
   attachGeminiBridge,
+  buildThinkingConfig,
   classifyNonSpeech,
   computePcm16Rms,
   createGeminiSession,
@@ -184,7 +185,7 @@ for (const sample of [
   const session = createGeminiSession({
     callRecord,
     apiKey: 'test-key',
-    model: 'gemini-live-test',
+    model: 'gemini-2.5-flash-native-audio-latest',
     voice: 'Charon',
     speakFirstDelayMs: 0,
     createWebSocket: (url) => {
@@ -286,7 +287,7 @@ for (const sample of [
   const session = createGeminiSession({
     callRecord,
     apiKey: 'test-key',
-    model: 'gemini-live-test',
+    model: 'gemini-2.5-flash-native-audio-latest',
     voice: 'Charon',
     speakFirstDelayMs: 0,
     deafWatchdogMs: 0,
@@ -373,7 +374,7 @@ for (const sample of [
   const session = createGeminiSession({
     callRecord,
     apiKey: 'test-key',
-    model: 'gemini-live-test',
+    model: 'gemini-2.5-flash-native-audio-latest',
     voice: 'Charon',
     speakFirstDelayMs: 5000,
     deafWatchdogMs: 0,
@@ -426,7 +427,7 @@ for (const sample of [
   const session = createGeminiSession({
     callRecord,
     apiKey: 'test-key',
-    model: 'gemini-live-test',
+    model: 'gemini-2.5-flash-native-audio-latest',
     voice: 'Charon',
     speakFirstDelayMs: 5000,
     deafWatchdogMs: 50,
@@ -482,7 +483,7 @@ for (const sample of [
   const session = createGeminiSession({
     callRecord,
     apiKey: 'test-key',
-    model: 'gemini-live-test',
+    model: 'gemini-2.5-flash-native-audio-latest',
     voice: 'Charon',
     speakFirstDelayMs: 5000,
     deafWatchdogMs: 0,
@@ -584,7 +585,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   const session = createGeminiSession({
     callRecord,
     apiKey: 'test-key',
-    model: 'gemini-live-test',
+    model: 'gemini-2.5-flash-native-audio-latest',
     voice: 'Charon',
     speakFirstDelayMs: 5000,
     deafWatchdogMs: 0,
@@ -788,7 +789,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   const session = createGeminiSession({
     callRecord,
     apiKey: 'test-key',
-    model: 'gemini-live-test',
+    model: 'gemini-2.5-flash-native-audio-latest',
     voice: 'Charon',
     speakFirstDelayMs: 5000,
     deafWatchdogMs: 50,
@@ -1541,6 +1542,40 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   const late = await run({ turnCompleteAfter: true, audioAfterMs: 40 });
   assert.equal(late.hangups, 1, 'Late goodbye still plays, then the mark');
   assert.equal(late.callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
+}
+
+// buildThinkingConfig + gemini-3.8-live setup payload
+{
+  assert.deepEqual(buildThinkingConfig('gemini-2.5-flash-native-audio-latest', -1), {
+    thinkingConfig: { thinkingBudget: -1 },
+  });
+  assert.deepEqual(buildThinkingConfig('models/gemini-2.5-flash-native-audio-preview-12-2025', 0), {
+    thinkingConfig: { thinkingBudget: 0 },
+  });
+  assert.deepEqual(buildThinkingConfig('gemini-3.8-live', -1), {});
+  assert.deepEqual(buildThinkingConfig('models/gemini-3.8-live', -1, 'LOW'), {
+    thinkingConfig: { thinkingLevel: 'LOW' },
+  });
+
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  let geminiWs = null;
+  const session = createGeminiSession({
+    callRecord: { callId: 'g38', goal: 'Test', transcript: [], events: [], errors: [] },
+    apiKey: 'test-key',
+    model: 'gemini-3.8-live',
+    voice: 'Charon',
+    deafWatchdogMs: 0,
+    createWebSocket: (url) => {
+      geminiWs = new MockWebSocket(url);
+      return geminiWs;
+    },
+  });
+  session.attachTwilio(twilioWs);
+  geminiWs.open();
+  assert.equal(geminiWs.sent[0].setup.model, 'models/gemini-3.8-live');
+  assert.equal(geminiWs.sent[0].setup.generationConfig.thinkingConfig, undefined);
+  twilioWs.emit('close');
 }
 
 console.log('All Gemini bridge tests passed!');

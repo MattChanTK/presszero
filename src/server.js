@@ -117,7 +117,7 @@ export function startBridgeServer({
   publicUrl,
   getPublicUrl,
   geminiApiKey,
-  model = 'gemini-2.5-flash-native-audio-latest',
+  model = 'gemini-3.8-live',
   voice = 'Kore',
   twilioClient,
   callsMap = new Map(),
