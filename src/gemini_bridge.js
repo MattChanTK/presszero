@@ -28,6 +28,52 @@ export const HANGUP_PLAYBACK_PAD_MS = 400;
 // Cap from scheduleHangup so a lost mark cannot leave the line up.
 export const HANGUP_PLAYBACK_MAX_MS = 15000;
 
+// Live API RealtimeInputConfig. One place. Enums from ActivityHandling, StartSensitivity, EndSensitivity.
+// https://ai.google.dev/api/live
+// NO_INTERRUPTION made the model ignore caller audio while it was talking (call fe24dbe15245).
+// START_OF_ACTIVITY_INTERRUPTS is the API default and is set explicitly so a real talk-over cuts the turn.
+// START_SENSITIVITY_LOW detects the start of speech less often. prefixPaddingMs is how long speech must
+// last before that start is committed; a lower value is more sensitive and raises false positives.
+// 400ms is the middle of 300–500: a one-word echo ('Aí', 'pick') is shorter, and "orange banana apple"
+// still commits during the phrase. The committed audio includes the prefix, so the first syllable is kept.
+// End stays HIGH with 450ms of silence so a real caller turn still ends promptly.
+export const GOAWAY_TURN_WAIT_MS = 8000;
+export const GOAWAY_TIMELEFT_MARGIN_MS = 15000;
+export const LIVE_ACTIVITY_DETECTION = {
+  activityHandling: 'START_OF_ACTIVITY_INTERRUPTS',
+  disabled: false,
+  prefixPaddingMs: 400,
+  silenceDurationMs: 450,
+  endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+  startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+};
+
+/** Protobuf JSON Duration ("300s", "300.5s") or { seconds, nanos } to milliseconds. Unknown is null. */
+export function parseGoAwayTimeLeftMs(timeLeft) {
+  if (timeLeft == null || timeLeft === '') return null;
+  if (typeof timeLeft === 'number' && Number.isFinite(timeLeft)) return Math.max(0, Math.round(timeLeft * 1000));
+  if (typeof timeLeft === 'object') {
+    const seconds = Number(timeLeft.seconds ?? 0);
+    const nanos = Number(timeLeft.nanos ?? 0);
+    if (!Number.isFinite(seconds)) return null;
+    return Math.max(0, Math.round(seconds * 1000 + (Number.isFinite(nanos) ? nanos / 1e6 : 0)));
+  }
+  const match = String(timeLeft).trim().match(/^(-?\d+(?:\.\d+)?)s$/);
+  if (!match) return null;
+  return Math.max(0, Math.round(Number(match[1]) * 1000));
+}
+
+/** How long to wait for turnComplete after goAway. Idle turns wait 0. Open turns wait well before timeLeft. */
+export function goAwayWaitMs(
+  timeLeft,
+  { turnOpen, turnWaitMs = GOAWAY_TURN_WAIT_MS, marginMs = GOAWAY_TIMELEFT_MARGIN_MS } = {}
+) {
+  if (!turnOpen) return 0;
+  const left = parseGoAwayTimeLeftMs(timeLeft);
+  if (left == null) return turnWaitMs;
+  return Math.min(turnWaitMs, Math.max(0, left - marginMs));
+}
+
 /**
  * Apology threshold for a fresh reconnect. Base is RECONNECT_APOLOGY_MS unless this call's
  * turn_latency p95 is higher, in which case p95 plus RECONNECT_APOLOGY_P95_MARGIN_MS wins.
@@ -107,7 +153,7 @@ export function buildSystemPrompt({
     '- If you reach an automated phone tree (IVR), listen for the right option and call the `send_dtmf` tool with the exact digits (or speak clearly if it asks for voice input).',
     '- When you are put on hold or in a queue, call `set_phase` with `hold`, then say nothing at all. Never write or say bracketed text such as [On hold].',
     '- Call `set_phase` with `human` the moment a live person speaks to you. Call it with `ivr` when an automated menu returns.',
-    '- You keep hearing the other person while you talk. If they truly talk over you with real words, finish your current phrase briefly, or say a short natural "oh, go ahead" and stop, then answer what they said. Ignore backchannels ("yeah", "mm-hm", "ok") and noise. Do not stop for those.',
+    '- If the other person interrupts you, do not repeat the cut-off sentence. If you need to show you stopped, say a short natural "oh sorry, go ahead", then answer what they just said.',
     '- If a live person goes quiet, check in naturally in your own short words. Never repeat a check-in you already said. Vary it ("you still with me?", "hello?", "did I lose you?"). If the bridge asks you to check in, follow that note and say only the check-in. If it asks you to end the call, say a brief goodbye and call `end_call`.',
     '- Whenever a human representative introduces themselves or you are transferred to a new person, call `set_speaker_name` with their name (e.g. "David", "Nate (Umbrella)") so the transcript labels speakers clearly.',
     '- When a human answers, briefly state who you are calling for and your exact question.',
@@ -191,6 +237,8 @@ export function createGeminiSession({
   hangupPlaybackMaxMs = HANGUP_PLAYBACK_MAX_MS,
   hangupPostToolGraceMs,
   reconnectApologyMs = RECONNECT_APOLOGY_MS,
+  goAwayTurnWaitMs = GOAWAY_TURN_WAIT_MS,
+  goAwayTimeLeftMarginMs = GOAWAY_TIMELEFT_MARGIN_MS,
   onHangupRequested,
   onUpdate,
   onFinished,
@@ -217,7 +265,9 @@ export function createGeminiSession({
   let hangupPostToolAudio = false;
   let hangupGraceTimer = null;
   let geminiWs = null;
-  let pendingGeminiWs = null;
+  let goAwayTimer = null;
+  let goAwayArmed = false;
+  let goAwayDone = false;
   // Sockets we have finished with. Later turnComplete / transcripts on them must not duplicate a flushed turn.
   const retiredSockets = new WeakSet();
   let resumptionHandle = null;
@@ -482,11 +532,10 @@ export function createGeminiSession({
     connectTimer = setTimeout(() => {
       connectTimer = null;
       if (closed) return;
-      if (ws !== geminiWs && ws !== pendingGeminiWs) return;
+      if (ws !== geminiWs) return;
       if (geminiReady && geminiWs === ws) return;
       ws._localClose = true;
       if (geminiWs === ws) geminiWs = null;
-      if (pendingGeminiWs === ws) pendingGeminiWs = null;
       retiredSockets.add(ws);
       try {
         ws.close(1000, 'connect_timeout');
@@ -718,8 +767,8 @@ export function createGeminiSession({
     hangupMarkWaiting = null;
   };
 
-  // Playback clear is for send_dtmf and a bracket-only turn. Caller speech and
-  // serverContent.interrupted do not clear: activityHandling is NO_INTERRUPTION.
+  // Playback clear: interrupted (barge-in), send_dtmf, and a bracket-only turn.
+  // Caller media alone does not clear. Hangup waits for the goodbye to play.
   const sendTwilioClear = () => {
     if (!streamSid) return;
     invalidatePlaybackMarks();
@@ -866,6 +915,8 @@ export function createGeminiSession({
     clearConnectTimer();
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = null;
+    if (goAwayTimer) clearTimeout(goAwayTimer);
+    goAwayTimer = null;
     if (livenessTimer) {
       clearInterval(livenessTimer);
       livenessTimer = null;
@@ -875,31 +926,103 @@ export function createGeminiSession({
     flushTurn();
     callRecord.endedAt = new Date().toISOString();
     const active = geminiWs;
-    const pending = pendingGeminiWs;
     geminiWs = null;
-    pendingGeminiWs = null;
-    for (const sock of [active, pending]) {
-      if (sock) sock._localClose = true;
-      if (sock && (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING)) {
+    if (active) {
+      active._localClose = true;
+      if (active.readyState === WebSocket.OPEN || active.readyState === WebSocket.CONNECTING) {
         try {
-          sock.close();
+          active.close();
         } catch {}
       }
     }
     if (onFinished) onFinished(callRecord);
   };
 
-  function connectGemini({ mode = 'initial', replaceOnReady = false } = {}) {
+  function modelTurnOpen() {
+    return modelAudioThisTurn || aiTurnInProgress || toolCallInFlight;
+  }
+
+  function finishGoAwayHandover() {
+    if (closed || !goAwayArmed || goAwayDone || hangupPending) return;
+    goAwayDone = true;
+    if (goAwayTimer) clearTimeout(goAwayTimer);
+    goAwayTimer = null;
+    const old = geminiWs;
+    const cutOff = modelAudioThisTurn;
+    flushTurn();
+    modelAudioThisTurn = false;
+    dropAiAudio = false;
+    pendingMidSentence = cutOff;
+    geminiReady = false;
+    reconnecting = true;
+    live.setRuntime({ geminiReady: false, reconnecting: true, hangupPending, toolPending: toolCallInFlight });
+    if (pcmBatch.length) pendingPcmFrames.push(...pcmBatch.splice(0, pcmBatch.length));
+    while (pendingPcmFrames.length > maxPendingFrames) pendingPcmFrames.shift();
+    geminiWs = null;
+    if (old) {
+      old._localClose = true;
+      retiredSockets.add(old);
+      try {
+        old.close(1000, 'goAway_handoff');
+      } catch {}
+    }
+    callRecord.events.push({
+      time: new Date().toISOString(),
+      type: 'gemini_go_away_handover',
+      mode: 'resume',
+      midSentence: cutOff,
+    });
+    notifyUpdate();
+    // Not a liveness failure. The new socket opens only after the old one is closed.
+    connectGemini({ mode: 'resume' });
+  }
+
+  function beginGoAwayHandover(timeLeft) {
+    if (closed || hangupPending || goAwayArmed || goAwayDone) return;
+    if (!resumptionHandle) {
+      callRecord.events.push({
+        time: new Date().toISOString(),
+        type: 'gemini_go_away_skipped',
+        reason: 'no_handle',
+      });
+      notifyUpdate();
+      return;
+    }
+    goAwayArmed = true;
+    const turnOpen = modelTurnOpen();
+    const waitMs = goAwayWaitMs(timeLeft, {
+      turnOpen,
+      turnWaitMs: goAwayTurnWaitMs,
+      marginMs: goAwayTimeLeftMarginMs,
+    });
+    callRecord.events.push({
+      time: new Date().toISOString(),
+      type: 'gemini_go_away_wait',
+      waitMs,
+      midTurn: turnOpen,
+    });
+    notifyUpdate();
+    if (waitMs <= 0) {
+      finishGoAwayHandover();
+      return;
+    }
+    goAwayTimer = setTimeout(() => {
+      goAwayTimer = null;
+      finishGoAwayHandover();
+    }, waitMs);
+    if (typeof goAwayTimer.unref === 'function') goAwayTimer.unref();
+  }
+
+  function maybeFinishGoAway() {
+    if (!goAwayArmed || goAwayDone || modelTurnOpen()) return;
+    finishGoAwayHandover();
+  }
+
+  function connectGemini({ mode = 'initial' } = {}) {
     if (closed) return;
-    if (!replaceOnReady) {
-      geminiReady = false;
-    }
+    geminiReady = false;
     const ws = createWebSocket(wsUrl);
-    if (replaceOnReady) {
-      pendingGeminiWs = ws;
-    } else {
-      geminiWs = ws;
-    }
+    geminiWs = ws;
 
     ws.on('open', () => {
       if (closed) return;
@@ -922,15 +1045,13 @@ export function createGeminiSession({
             ...buildThinkingConfig(model, thinkingBudget, thinkingLevel),
           },
           realtimeInputConfig: {
-            // Live API ActivityHandling. Caller activity must not cut model audio.
-            // Automatic detection stays on so a caller turn still ends.
-            activityHandling: 'NO_INTERRUPTION',
+            activityHandling: LIVE_ACTIVITY_DETECTION.activityHandling,
             automaticActivityDetection: {
-              disabled: false,
-              prefixPaddingMs: 200,
-              silenceDurationMs: 450,
-              endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-              startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+              disabled: LIVE_ACTIVITY_DETECTION.disabled,
+              prefixPaddingMs: LIVE_ACTIVITY_DETECTION.prefixPaddingMs,
+              silenceDurationMs: LIVE_ACTIVITY_DETECTION.silenceDurationMs,
+              endOfSpeechSensitivity: LIVE_ACTIVITY_DETECTION.endOfSpeechSensitivity,
+              startOfSpeechSensitivity: LIVE_ACTIVITY_DETECTION.startOfSpeechSensitivity,
             },
           },
           inputAudioTranscription: {},
@@ -1038,7 +1159,7 @@ export function createGeminiSession({
 
     ws.on('message', async (raw) => {
       if (retiredSockets.has(ws)) return;
-      if (ws !== geminiWs && ws !== pendingGeminiWs) return;
+      if (ws !== geminiWs) return;
       let msg;
       try {
         msg = JSON.parse(raw.toString());
@@ -1057,38 +1178,21 @@ export function createGeminiSession({
           faultSocket = ws;
           faultDropAt = Date.now() + faultInjection.dropGeminiOutputAfterMs;
         }
-        if (replaceOnReady && ws === pendingGeminiWs) {
-          const oldWs = geminiWs;
-          geminiWs = ws;
-          pendingGeminiWs = null;
-          geminiReady = true;
-          reconnecting = false;
-          console.log(`[CALL ${callRecord.callId}] Gemini Live session handed off (${model}, voice=${voice})`);
-          live.setRuntime({ geminiReady: true, reconnecting: false, hangupPending, toolPending: toolCallInFlight });
-          live.noteReady();
-          flushPendingAudio();
-          if (oldWs && (oldWs.readyState === WebSocket.OPEN || oldWs.readyState === WebSocket.CONNECTING)) {
-            retiredSockets.add(oldWs);
-            oldWs._localClose = true;
-            try {
-              oldWs.close(1000, 'goAway_handoff');
-            } catch {}
-          }
+        goAwayArmed = false;
+        goAwayDone = false;
+        geminiReady = true;
+        reconnecting = false;
+        live.setRuntime({ geminiReady: true, reconnecting: false, hangupPending, toolPending: toolCallInFlight });
+        live.noteReady();
+        drainLiveness();
+        const label = mode === 'fresh' ? 'reconnected_fresh' : mode === 'resume' ? 'resumed' : 'ready';
+        console.log(`[CALL ${callRecord.callId}] Gemini Live session ${label} (${model}, voice=${voice})`);
+        flushPendingAudio();
+        if (pendingMidSentence) {
+          pendingMidSentence = false;
+          sendHiddenTurn(MID_SENTENCE_WAKE_TEXT);
         } else {
-          geminiReady = true;
-          reconnecting = false;
-          live.setRuntime({ geminiReady: true, reconnecting: false, hangupPending, toolPending: toolCallInFlight });
-          live.noteReady();
-          drainLiveness();
-          const label = mode === 'fresh' ? 'reconnected_fresh' : mode === 'resume' ? 'resumed' : 'ready';
-          console.log(`[CALL ${callRecord.callId}] Gemini Live session ${label} (${model}, voice=${voice})`);
-          flushPendingAudio();
-          if (pendingMidSentence) {
-            pendingMidSentence = false;
-            sendHiddenTurn(MID_SENTENCE_WAKE_TEXT);
-          } else {
-            maybeScheduleSpeakFirst();
-          }
+          maybeScheduleSpeakFirst();
         }
         return;
       }
@@ -1102,18 +1206,14 @@ export function createGeminiSession({
 
       if (msg.goAway) {
         console.log(
-          `[CALL ${callRecord.callId}] Gemini sent goAway (timeLeft=${msg.goAway.timeLeft || 'soon'}) — opening zero-gap replacement...`
+          `[CALL ${callRecord.callId}] Gemini sent goAway (timeLeft=${msg.goAway.timeLeft || 'soon'}) — close this socket, then resume`
         );
         callRecord.events.push({
           time: new Date().toISOString(),
           type: 'gemini_go_away',
           timeLeft: msg.goAway.timeLeft || null,
         });
-        if (!reconnecting && !closed && !hangupPending && resumptionHandle) {
-          reconnecting = true;
-          connectGemini({ mode: 'resume', replaceOnReady: true });
-        }
-        return;
+        notifyUpdate();
       }
 
       if (ws === faultSocket && faultDropAt != null && Date.now() >= faultDropAt) return;
@@ -1129,6 +1229,16 @@ export function createGeminiSession({
           sawAnyTurnActivity = true;
           cancelSpeakFirst();
         }
+        if (sc.interrupted) {
+          cancelHangup('interrupted');
+          modelAudioThisTurn = false;
+          // Real barge-in. Clear Twilio so the cut-off line stops. Cancel first so a
+          // mark echoed for the cleared buffer cannot hang up.
+          sendTwilioClear();
+          flushTurn();
+          maybeFinishGoAway();
+        }
+
         if (sc.inputTranscription?.text) {
           stats.inputTranscriptionCount++;
           stats.lastInputTranscriptionAt = stats.lastServerContentAt;
@@ -1196,6 +1306,7 @@ export function createGeminiSession({
           drainLiveness();
           if (hangupDeferMark && !hangupPostToolAudio) armHangupGrace();
           releaseHangupMarkHold();
+          maybeFinishGoAway();
         }
       }
 
@@ -1290,6 +1401,7 @@ export function createGeminiSession({
           flushPendingAudio();
         }
       }
+      if (msg.goAway) beginGoAwayHandover(msg.goAway.timeLeft ?? null);
     });
 
     ws.on('error', (err) => {
@@ -1300,20 +1412,6 @@ export function createGeminiSession({
     ws.on('close', (code, reason) => {
       const reasonStr = reason ? reason.toString() : '';
       console.log(`[CALL ${callRecord.callId}] Gemini WS closed (${code} ${reasonStr})`);
-      if (replaceOnReady && ws === pendingGeminiWs) {
-        pendingGeminiWs = null;
-        reconnecting = false;
-        noteAbnormalGeminiClose(code, reasonStr);
-        callRecord.events.push({
-          time: new Date().toISOString(),
-          type: 'gemini_ws_close',
-          code,
-          reason: reasonStr,
-          recovery: 'standby_aborted',
-        });
-        notifyUpdate();
-        return;
-      }
       // Replaced, probe-retired, or already torn down. Do not flush that socket's successor.
       if (ws !== geminiWs) return;
       retiredSockets.add(ws);

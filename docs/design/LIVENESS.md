@@ -47,7 +47,7 @@ Function calls block until `toolResponse`. `ack` and `set_phase` are declared `N
 
 That signal clears the Gemini-owes timer, succeeds an in-flight probe, and starts `modelBusyWindowMs`. `model_activity` is logged only when this changes liveness state, not once per audio frame.
 
-Liveness does not need `interrupted`. With `activityHandling: NO_INTERRUPTION` the server may never send it. Audio forwarded to Twilio, the output transcript, any tool, `turnComplete`, `generationComplete`, `waitingForInput`, and top-level `voiceActivity` still clear a reply-owed probe. A mid-sentence wake on reconnect is `modelAudioThisTurn` with no `turnComplete` yet. It does not look at `interrupted`. If `interrupted` does arrive, it still counts as activity. It does not clear Twilio playback and it does not clear `modelAudioThisTurn`.
+`interrupted` is model activity, and it also clears Twilio playback. A reply-owed probe still clears without it: forwarded audio, the output transcript, any tool, `turnComplete`, `generationComplete`, `waitingForInput`, or top-level `voiceActivity`. A mid-sentence wake is `modelAudioThisTurn` with no `turnComplete` yet. `interrupted` clears that flag, so a barge-in is not a wake and the model does not repeat the cut-off line.
 
 ### 4.2 Who owes the next turn
 
@@ -105,7 +105,7 @@ Prompt: on hold, call `set_phase` hold and say nothing. Never write `[On hold]`.
 
 No fixed total cap.
 
-A failure is a probe timeout, a close we did not initiate, or a new socket that misses `setupComplete` within `connectTimeoutMs` (8000). Not failures: our own close, `goAway`, and the polite `end_call` after check-ins.
+A failure is a probe timeout, a close we did not initiate, or a new socket that misses `setupComplete` within `connectTimeoutMs` (8000). Not failures: our own close, a `goAway` handover, and the polite `end_call` after check-ins.
 
 Backoff for consecutive failures: 0, 0.5, 1, 2, 4s, plus small jitter. `maxFailuresInWindow` (4) inside `failureWindowMs` (60000) hangs up with `gemini_unrecoverable`. The list clears when a probe is answered or a model turn reaches `turnComplete`.
 
@@ -117,19 +117,27 @@ Twilio `timeLimit` (`--max-minutes`, default 30) remains the absolute backstop.
 
 The fresh prompt gets the transcript and the phase. Caller audio during the gap is buffered and the whole buffer is replayed. Cap `pendingAudioMaxMs` 60000 (about 3000 frames of 20ms). Older frames drop off the front. Replay is a burst, same as today.
 
-No wake on an idle drop. If `modelAudioThisTurn` is set (audio already sent to Twilio, no `turnComplete` yet), one wake says to finish the sentence and not apologise. That flag is not cleared by `interrupted`. A transcript-only partial is not mid-sentence: the other party did not hear it. It is still flushed into the resume prompt.
+No wake on an idle drop. If `modelAudioThisTurn` is set (audio already sent to Twilio, no `turnComplete` yet), one wake says to finish the sentence and not apologise. `interrupted` clears that flag, so a barge-in does not wake. A transcript-only partial is not mid-sentence: the other party did not hear it. It is still flushed into the resume prompt.
 
 `RECONNECT_APOLOGY_MS` stays because the post-tool hangup grace uses it.
 
 Bracket-only output (`[On hold]`, `(silence)`) is not transcript and not resume text. If the first output-transcript delta of a turn starts with `[` or `(`, the bridge sends Twilio `clear` and drops the rest of that turn's audio. A few hundred milliseconds can already have played if audio beat the transcript.
 
-### 4.8 No barge-in
+### 4.8 Barge-in, hardened
 
-Call `dcad8f81c437` on `gemini-3.8-live` had 0 errors and 0 reconnects, and liveness was fine. The bot still stopped mid-sentence. Caller transcripts were junk one-word bits (`Aí`, `pick`, `Oi`, `baila`): noise and echo. Gemini's default `ActivityHandling` is `START_OF_ACTIVITY_INTERRUPTS`, which cuts the model turn, and the bridge then sent Twilio `clear`, which dropped the audio already queued.
+Call `dcad8f81c437` cut the bot off on junk transcripts (`Aí`, `pick`, `Oi`, `baila`). `NO_INTERRUPTION` stopped that, and it also made the model deaf while it talked. On call `fe24dbe15245` Matthew said "orange banana apple" over the bot. The bot never heard it and never yielded.
 
-Setup now sets `realtimeInputConfig.activityHandling` to `NO_INTERRUPTION` (Live API `RealtimeInputConfig.activityHandling`, enum `ActivityHandling`). `automaticActivityDetection` stays enabled (`disabled: false`, same 450ms silence and 200ms prefix), so a caller turn still ends. The bridge does not send Twilio `clear` for caller media or for `serverContent.interrupted`. `clear` remains for `send_dtmf` and for a bracket-only turn. Hangup does not clear: it still waits until the goodbye has played.
+`activityHandling` is `START_OF_ACTIVITY_INTERRUPTS` again (Live API `ActivityHandling`, the default, set explicitly). A real start of speech cuts the model, and `serverContent.interrupted` sends Twilio `clear` so queued bot audio stops. Caller media alone does not clear. `clear` also stays for `send_dtmf` and a bracket-only turn. Hangup still waits for the goodbye.
 
-The system prompt says the model keeps hearing the other person while it talks. Real words over the bot: finish the current phrase briefly, or say a short "oh, go ahead" and stop, then answer. Backchannels (`yeah`, `mm-hm`, `ok`) and noise are ignored. Whether the model follows that is not something the bridge can force.
+Start detection is less twitchy. `automaticActivityDetection.startOfSpeechSensitivity` is `START_SENSITIVITY_LOW` (detects the start of speech less often). `prefixPaddingMs` is 400. The API says a lower prefix is more sensitive and raises false positives; 400ms is the middle of 300–500, longer than a one-word echo and still inside a real phrase. The prefix is included in the turn, so the first syllable is kept. `endOfSpeechSensitivity` stays `END_SENSITIVITY_HIGH` and `silenceDurationMs` stays 450, so a caller turn still ends promptly. All of these live in `LIVE_ACTIVITY_DETECTION`.
+
+After an interrupt the prompt says: do not repeat the cut-off sentence. If you need to show you stopped, say a short "oh sorry, go ahead", then answer what they just said.
+
+### 4.9 goAway handover
+
+`goAway` is the server saying this socket will be aborted (`timeLeft`, on `fe24dbe15245` that was `300s`). Opening a second socket with the same resumption handle while the first is still open gets `1008` `BidiGenerateContent session is already connected to an existing client`, logged as `gemini_ws_close` with `recovery: standby_aborted`. That handover is not a failure and does not count toward the reconnect limit.
+
+On `goAway`, if a model turn is open, wait for `turnComplete` or a deadline, whichever comes first. The deadline is `min(GOAWAY_TURN_WAIT_MS, timeLeft - GOAWAY_TIMELEFT_MARGIN_MS)` (8000 and 15000). An idle turn waits 0. Unknown `timeLeft` uses the 8s cap. Then close the old socket and only then open a new one with the latest handle. Caller audio during that gap uses the existing replay buffer. No wake unless audio was already sent and `turnComplete` had not arrived. A barge-in clears that flag, so it does not wake.
 
 ## 5. Diagrams
 

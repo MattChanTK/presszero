@@ -10,7 +10,7 @@ Node.js 20+, ESM, no build step. Deps: `dotenv`, `twilio`, `ws`. Entry points in
 | `src/config.js` | Tracked non-secret defaults (`DEFAULT_GEMINI_LIVE_MODEL`, `DEFAULT_GEMINI_VOICE`, `DEFAULT_PORT`, `DEFAULT_MAX_MINUTES`) | default model, voice, port, timeout |
 | [`src/server.js`](code/server.md) | HTTP + WebSocket server on `PORT` (8787): TwiML webhook, Twilio Media Stream socket, hands audio to the bridge | webhook routes, stream handling |
 | [`src/liveness.js`](design/LIVENESS.md) | Probe/phase/check-in timers. No sockets. | when to probe, hold, check-in wording, reconnect streak |
-| [`src/gemini_bridge.js`](code/gemini-bridge.md) | Gemini Live session: system prompt, tools `send_dtmf`, `set_phase`, `ack`, `set_speaker_name`, `end_call`, no barge-in cut-off, silent reconnect, live transcript logs to `logs/` | agent behaviour, prompts, tools, log format |
+| [`src/gemini_bridge.js`](code/gemini-bridge.md) | Gemini Live session: system prompt, tools `send_dtmf`, `set_phase`, `ack`, `set_speaker_name`, `end_call`, barge-in with a slower speech start, goAway close-then-resume, live transcript logs to `logs/` | agent behaviour, prompts, tools, log format |
 | [`src/audio.js`](code/audio.md) | pure-JS μ-law 8k <-> PCM 16k/24k transcoding, DTMF tone synthesis | audio formats, DTMF |
 | [`src/mcp_server.js`](code/mcp-server.md) | zero-dep stdio MCP server: `place_phone_call` (async), `list_call_logs`, `read_call_log` | MCP tools |
 | `src/test_audio.js` | assert-based audio + DTMF tests (run by `kit/tools/check.sh`) | |

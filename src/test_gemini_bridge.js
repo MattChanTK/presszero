@@ -9,6 +9,11 @@ import {
   createGeminiSession,
   formatTranscriptForResume,
   isFarewellText,
+  GOAWAY_TIMELEFT_MARGIN_MS,
+  GOAWAY_TURN_WAIT_MS,
+  goAwayWaitMs,
+  LIVE_ACTIVITY_DETECTION,
+  parseGoAwayTimeLeftMs,
   RECONNECT_APOLOGY_MS,
   reconnectApologyThresholdMs,
 } from './gemini_bridge.js';
@@ -125,14 +130,18 @@ for (const sample of [
 
   assert.equal(geminiWs.sent.length, 1, 'Expected setup message on open');
   const realtime = geminiWs.sent[0].setup?.realtimeInputConfig;
-  assert.equal(realtime?.activityHandling, 'NO_INTERRUPTION');
-  const vad = realtime?.automaticActivityDetection;
-  assert.deepEqual(vad, {
-    disabled: false,
-    prefixPaddingMs: 200,
-    silenceDurationMs: 450,
-    endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-    startOfSpeechSensitivity: 'START_SENSITIVITY_HIGH',
+  assert.equal(LIVE_ACTIVITY_DETECTION.activityHandling, 'START_OF_ACTIVITY_INTERRUPTS');
+  assert.equal(LIVE_ACTIVITY_DETECTION.startOfSpeechSensitivity, 'START_SENSITIVITY_LOW');
+  assert.equal(LIVE_ACTIVITY_DETECTION.prefixPaddingMs, 400);
+  assert.equal(LIVE_ACTIVITY_DETECTION.endOfSpeechSensitivity, 'END_SENSITIVITY_HIGH');
+  assert.equal(LIVE_ACTIVITY_DETECTION.silenceDurationMs, 450);
+  assert.equal(realtime?.activityHandling, LIVE_ACTIVITY_DETECTION.activityHandling);
+  assert.deepEqual(realtime?.automaticActivityDetection, {
+    disabled: LIVE_ACTIVITY_DETECTION.disabled,
+    prefixPaddingMs: LIVE_ACTIVITY_DETECTION.prefixPaddingMs,
+    silenceDurationMs: LIVE_ACTIVITY_DETECTION.silenceDurationMs,
+    endOfSpeechSensitivity: LIVE_ACTIVITY_DETECTION.endOfSpeechSensitivity,
+    startOfSpeechSensitivity: LIVE_ACTIVITY_DETECTION.startOfSpeechSensitivity,
   });
 
   // Pure silence / noise / punctuation turns from 'them' must be ignored
@@ -346,57 +355,152 @@ for (const sample of [
   twilioWs.emit('close');
 }
 
-// 8. Clean goAway -> keeps oldWs open until replacement setupComplete, passes handle, then closes oldWs
+// 8. goAway closes the old socket before opening the new one. No overlapping resume (that 1008s).
+//    Caller audio during the gap is replayed. An idle handover does not wake. A handle that
+//    arrives while a turn is still open is the one used. A deadline with no turnComplete wakes
+//    only if audio was already playing.
 {
-  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
-  twilioWs.readyState = WebSocket.OPEN;
+  assert.equal(parseGoAwayTimeLeftMs('300s'), 300000);
+  assert.equal(parseGoAwayTimeLeftMs('30.5s'), 30500);
+  assert.equal(parseGoAwayTimeLeftMs({ seconds: '300', nanos: 0 }), 300000);
+  assert.equal(parseGoAwayTimeLeftMs('soon'), null);
+  assert.equal(GOAWAY_TURN_WAIT_MS, 8000);
+  assert.equal(GOAWAY_TIMELEFT_MARGIN_MS, 15000);
+  assert.equal(goAwayWaitMs('300s', { turnOpen: false }), 0);
+  assert.equal(goAwayWaitMs('300s', { turnOpen: true }), 8000);
+  assert.equal(goAwayWaitMs('10s', { turnOpen: true }), 0);
+  assert.equal(goAwayWaitMs('20s', { turnOpen: true }), 5000);
+  assert.equal(goAwayWaitMs(null, { turnOpen: true }), 8000);
 
-  const sockets = [];
-  const callRecord = {
-    callId: 'goaway1',
-    callSid: 'CA_GA',
-    goal: 'Test goAway',
-    context: '',
-    callerName: 'Alex',
-    transcript: [],
-    events: [],
-    errors: [],
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const frame = Buffer.alloc(160, linearToMulawSample(400)).toString('base64');
+
+  const startSession = (callId, extra = {}) => {
+    const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+    twilioWs.readyState = WebSocket.OPEN;
+    const sockets = [];
+    const callRecord = {
+      callId,
+      callSid: 'CA_GA',
+      goal: 'Test goAway',
+      context: '',
+      callerName: 'Alex',
+      transcript: [],
+      events: [],
+      errors: [],
+    };
+    createGeminiSession({
+      callRecord,
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      deafWatchdogMs: 0,
+      createWebSocket: () => {
+        if (sockets.length >= 1) {
+          assert.equal(
+            sockets[0].readyState,
+            WebSocket.CLOSED,
+            'old socket must already be closed before the new one is created'
+          );
+        }
+        const ws = new MockWebSocket('wss://gemini.test');
+        sockets.push(ws);
+        return ws;
+      },
+      ...extra,
+    }).attachTwilio(twilioWs);
+    twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_GA', callSid: 'CA_GA' } });
+    const ws1 = sockets[0];
+    ws1.open();
+    ws1.receive({ setupComplete: {} });
+    return { twilioWs, sockets, callRecord, ws1 };
   };
 
-  const session = createGeminiSession({
-    callRecord,
-    apiKey: 'test-key',
-    model: DEFAULT_GEMINI_LIVE_MODEL,
-    voice: 'Charon',
-    speakFirstDelayMs: 5000,
-    deafWatchdogMs: 0,
-    createWebSocket: (url) => {
-      const ws = new MockWebSocket(url);
-      sockets.push(ws);
-      return ws;
-    },
-  });
+  const noOverlapFailure = (callRecord) => {
+    assert.equal(callRecord.errors.length, 0);
+    assert.equal(
+      callRecord.events.filter((e) => e.type === 'gemini_ws_close' || e.recovery === 'standby_aborted' || e.code === 1008)
+        .length,
+      0
+    );
+    assert.equal(callRecord.stats?.reconnects || 0, 0);
+  };
 
-  session.attachTwilio(twilioWs);
-  const ws1 = sockets[0];
-  ws1.open();
-  ws1.receive({ setupComplete: {} });
-  ws1.receive({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-healthy' } });
+  // Idle goAway: switch at once, replay audio that arrived while the new socket was not ready, no wake.
+  {
+    const { twilioWs, sockets, callRecord, ws1 } = startSession('goaway-idle');
+    ws1.receive({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-healthy' } });
+    ws1.receive({ goAway: { timeLeft: '300s' } });
+    assert.equal(ws1.readyState, WebSocket.CLOSED);
+    assert.equal(sockets.length, 2);
+    for (let i = 0; i < 5; i++) twilioWs.receive({ event: 'media', media: { payload: frame } });
+    const ws2 = sockets[1];
+    assert.equal(ws2.readyState, WebSocket.CONNECTING);
+    ws2.open();
+    assert.deepEqual(ws2.sent[0].setup.sessionResumption, { handle: 'handle-healthy' });
+    ws2.receive({ setupComplete: {} });
+    const replayBytes = ws2.sent
+      .filter((m) => m.realtimeInput?.audio)
+      .reduce((sum, msg) => sum + Buffer.from(msg.realtimeInput.audio.data, 'base64').length, 0);
+    assert.equal(replayBytes, 5 * 640);
+    assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0, 'idle goAway does not wake');
+    noOverlapFailure(callRecord);
+    twilioWs.emit('close');
+  }
 
-  ws1.receive({ goAway: { timeLeft: '30s' } });
-  assert.equal(sockets.length, 2);
-  assert.equal(ws1.readyState, WebSocket.OPEN, 'oldWs must stay open until replacement is ready');
+  // Mid-turn: wait for turnComplete. A newer handle wins. Completed turn does not wake.
+  {
+    const { twilioWs, sockets, callRecord, ws1 } = startSession('goaway-turn');
+    ws1.receive({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-old' } });
+    ws1.receive({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+        },
+      },
+    });
+    ws1.receive({ goAway: { timeLeft: '300s' } });
+    assert.equal(sockets.length, 1, 'open turn waits; the new socket is not opened yet');
+    assert.equal(ws1.readyState, WebSocket.OPEN);
+    ws1.receive({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-new' } });
+    ws1.receive({ serverContent: { turnComplete: true } });
+    assert.equal(ws1.readyState, WebSocket.CLOSED);
+    const ws2 = sockets[1];
+    ws2.open();
+    assert.deepEqual(ws2.sent[0].setup.sessionResumption, { handle: 'handle-new' });
+    ws2.receive({ setupComplete: {} });
+    assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0);
+    noOverlapFailure(callRecord);
+    twilioWs.emit('close');
+  }
 
-  const ws2 = sockets[1];
-  ws2.open();
-  assert.deepEqual(ws2.sent[0].setup.sessionResumption, { handle: 'handle-healthy' });
-  assert.equal(ws1.readyState, WebSocket.OPEN);
-
-  ws2.receive({ setupComplete: {} });
-  assert.equal(ws1.readyState, WebSocket.CLOSED, 'oldWs must close after replacement setupComplete');
-  assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0, 'goAway swap must not apologize or wake');
-
-  twilioWs.emit('close');
+  // Deadline with no turnComplete: still close-then-open, and the cut-off line gets one wake.
+  {
+    const { twilioWs, sockets, callRecord, ws1 } = startSession('goaway-deadline', { goAwayTurnWaitMs: 40 });
+    ws1.receive({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-mid' } });
+    ws1.receive({
+      serverContent: {
+        modelTurn: {
+          parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+        },
+      },
+    });
+    ws1.receive({ goAway: { timeLeft: '300s' } });
+    assert.equal(sockets.length, 1);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(ws1.readyState, WebSocket.CLOSED);
+    assert.equal(sockets.length, 2);
+    const ws2 = sockets[1];
+    ws2.open();
+    ws2.receive({ setupComplete: {} });
+    const wake = ws2.sent.find((m) => m.clientContent);
+    assert.ok(wake);
+    assert.match(wake.clientContent.turns[0].parts[0].text, /cut off mid-sentence/);
+    noOverlapFailure(callRecord);
+    twilioWs.emit('close');
+  }
 }
 
 // 9. Continuous loud audio is not a freeze. A finished caller turn with no model activity gets one hidden probe. ack clears it.
@@ -1795,7 +1899,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   twilio2.emit('close');
 }
 
-// 24. Caller speech and interrupted do not clear Twilio playback. Mid-sentence wake needs no interrupted.
+// 24. Real barge-in clears Twilio. Caller media alone does not. The prompt acks an interrupt and does not replay the line.
 {
   const pcm24k = Buffer.alloc(960);
   for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
@@ -1803,8 +1907,8 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   twilioWs.readyState = WebSocket.OPEN;
   const sockets = [];
   const callRecord = {
-    callId: 'nocut',
-    callSid: 'CA_NOCUT',
+    callId: 'barge1',
+    callSid: 'CA_BARGE',
     goal: 'Keep talking',
     context: '',
     callerName: 'Alex',
@@ -1824,15 +1928,20 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
       return ws;
     },
   }).attachTwilio(twilioWs);
-  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_NOCUT', callSid: 'CA_NOCUT' } });
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_BARGE', callSid: 'CA_BARGE' } });
   const ws1 = sockets[0];
   ws1.open();
   const prompt = ws1.sent[0].setup.systemInstruction.parts[0].text;
-  assert.match(prompt, /keep hearing the other person while you talk/);
-  assert.match(prompt, /oh, go ahead/);
-  assert.doesNotMatch(prompt, /are you still there/i);
-  assert.equal(ws1.sent[0].setup.realtimeInputConfig.activityHandling, 'NO_INTERRUPTION');
-  assert.equal(ws1.sent[0].setup.realtimeInputConfig.automaticActivityDetection.disabled, false);
+  const setup = ws1.sent[0].setup.realtimeInputConfig;
+  assert.equal(setup.activityHandling, 'START_OF_ACTIVITY_INTERRUPTS');
+  assert.equal(setup.automaticActivityDetection.startOfSpeechSensitivity, 'START_SENSITIVITY_LOW');
+  assert.equal(setup.automaticActivityDetection.prefixPaddingMs, 400);
+  assert.equal(setup.automaticActivityDetection.endOfSpeechSensitivity, 'END_SENSITIVITY_HIGH');
+  assert.equal(setup.automaticActivityDetection.silenceDurationMs, 450);
+  assert.match(prompt, /oh sorry, go ahead/);
+  assert.match(prompt, /do not repeat the cut-off sentence/i);
+  assert.match(prompt, /did I lose you\?/);
+  assert.doesNotMatch(prompt, /keep hearing the other person while you talk/);
   ws1.receive({ setupComplete: {} });
   ws1.receive({
     serverContent: {
@@ -1844,17 +1953,18 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.equal(twilioWs.sent.filter((m) => m.event === 'media').length, 1);
   const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
   for (let i = 0; i < 5; i++) twilioWs.receive({ event: 'media', media: { payload: loud } });
-  ws1.receive({ serverContent: { inputTranscription: { text: 'pick' } } });
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'caller media alone does not clear');
   ws1.receive({ serverContent: { interrupted: true } });
-  assert.equal(twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'caller speech must not clear bot audio');
-  assert.equal(twilioWs.sent.filter((m) => m.event === 'media').length, 1, 'queued bot audio stays');
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'clear').length, 1, 'interrupted clears queued bot audio');
   ws1.close(1011, Buffer.from('unavailable'));
   const ws2 = sockets[1];
   ws2.open();
   ws2.receive({ setupComplete: {} });
-  const wake = ws2.sent.find((m) => m.clientContent);
-  assert.ok(wake, 'audio already played, no turnComplete, still a mid-sentence wake');
-  assert.match(wake.clientContent.turns[0].parts[0].text, /cut off mid-sentence/);
+  assert.equal(
+    ws2.sent.filter((m) => m.clientContent).length,
+    0,
+    'a barge-in is not a mid-sentence wake'
+  );
   twilioWs.emit('close');
 }
 
