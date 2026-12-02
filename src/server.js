@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { attachGeminiBridge, createGeminiSession } from './gemini_bridge.js';
+import { DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_VOICE, DEFAULT_PORT } from './config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOGS_DIR = path.resolve(__dirname, '..', 'logs');
@@ -113,12 +114,12 @@ function xmlEscape(str) {
  * Start the HTTP + WebSocket bridge server.
  */
 export function startBridgeServer({
-  port = 8787,
+  port = DEFAULT_PORT,
   publicUrl,
   getPublicUrl,
   geminiApiKey,
-  model = 'gemini-3.8-live',
-  voice = 'Kore',
+  model = DEFAULT_GEMINI_LIVE_MODEL,
+  voice = DEFAULT_GEMINI_VOICE,
   twilioClient,
   callsMap = new Map(),
   onCallDone,

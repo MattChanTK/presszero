@@ -5,6 +5,12 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import twilio from 'twilio';
 import { startBridgeServer, saveCallLog } from './server.js';
+import {
+  DEFAULT_GEMINI_LIVE_MODEL,
+  DEFAULT_GEMINI_VOICE,
+  DEFAULT_MAX_MINUTES,
+  DEFAULT_PORT,
+} from './config.js';
 
 function parseArgs(argv) {
   const args = {};
@@ -169,10 +175,10 @@ async function main() {
   const twilioSid = process.env.TWILIO_ACCOUNT_SID;
   const twilioToken = process.env.TWILIO_AUTH_TOKEN;
   const twilioFrom = process.env.TWILIO_FROM_NUMBER;
-  const model = args.model || process.env.GEMINI_LIVE_MODEL || 'gemini-3.8-live';
-  const voice = args.voice || process.env.GEMINI_VOICE || 'Charon';
-  const port = Number(process.env.PORT || 8787);
-  const maxMinutes = Number(args['max-minutes'] || 30);
+  const model = args.model || process.env.GEMINI_LIVE_MODEL || DEFAULT_GEMINI_LIVE_MODEL;
+  const voice = args.voice || process.env.GEMINI_VOICE || DEFAULT_GEMINI_VOICE;
+  const port = Number(process.env.PORT || DEFAULT_PORT);
+  const maxMinutes = Number(args['max-minutes'] || DEFAULT_MAX_MINUTES);
   const callerName = args['caller-name'] || process.env.CALLER_NAME || 'the caller';
 
   if (args['dry-run']) {

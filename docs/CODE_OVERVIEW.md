@@ -7,6 +7,7 @@ Node.js 20+, ESM, no build step. Deps: `dotenv`, `twilio`, `ws`. Entry points in
 | File | What | Change here for |
 |---|---|---|
 | [`src/call.js`](code/call.md) | CLI (`npm run call`): reads .env, starts tunnel (Quick Tunnel, named tunnel, or localhost.run fallback), starts server, places Twilio call, polls status | call flags, tunnel logic, Twilio dial |
+| `src/config.js` | Tracked non-secret defaults (`DEFAULT_GEMINI_LIVE_MODEL`, `DEFAULT_GEMINI_VOICE`, `DEFAULT_PORT`, `DEFAULT_MAX_MINUTES`) | default model, voice, port, timeout |
 | [`src/server.js`](code/server.md) | HTTP + WebSocket server on `PORT` (8787): TwiML webhook, Twilio Media Stream socket, hands audio to the bridge | webhook routes, stream handling |
 | [`src/gemini_bridge.js`](code/gemini-bridge.md) | Gemini Live session: system prompt from goal/context, tools `send_dtmf`, `set_speaker_name`, `end_call`, barge-in, partial-turn flush, fresh-reconnect continuation, live transcript logs to `logs/` | agent behaviour, prompts, tools, log format |
 | [`src/audio.js`](code/audio.md) | pure-JS μ-law 8k <-> PCM 16k/24k transcoding, DTMF tone synthesis | audio formats, DTMF |
