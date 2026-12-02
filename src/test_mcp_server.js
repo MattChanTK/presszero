@@ -9,9 +9,9 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_SCRIPT = path.join(__dirname, 'mcp_server.js');
 
-function startMcp(logsDir) {
+function startMcp(logsDir, extraEnv = {}) {
   const proc = spawn(process.execPath, [MCP_SCRIPT], {
-    env: { ...process.env, PRESSZERO_LOGS_DIR: logsDir },
+    env: { ...process.env, PRESSZERO_LOGS_DIR: logsDir, ...extraEnv },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -189,6 +189,44 @@ try {
 
     const { code } = await mcp.close();
     assert.equal(code, 0);
+  }
+
+  // 3. A detached call keeps running (and logging) after the tool returns and the MCP server exits
+  {
+    const logsDir = path.join(tmpRoot, 'detached-logs');
+    const survivedMarkerPath = path.join(tmpRoot, 'fake-call-survived');
+    const fakeCallScriptPath = path.join(tmpRoot, 'fake_call.js');
+    fs.writeFileSync(
+      fakeCallScriptPath,
+      `import fs from 'node:fs';
+console.log('callId=abc123');
+console.log('Twilio Call SID: CA0123456789abcdef');
+console.log('Live transcript: /tmp/fake_abc123.md');
+const ticker = setInterval(() => console.log('still on the call'), 50);
+setTimeout(() => {
+  clearInterval(ticker);
+  fs.writeFileSync(${JSON.stringify(survivedMarkerPath)}, 'yes');
+}, 1500);
+`
+    );
+
+    const mcp = startMcp(logsDir, { PRESSZERO_CALL_SCRIPT: fakeCallScriptPath });
+    const placed = await mcp.call('tools/call', {
+      name: 'place_phone_call',
+      arguments: { to: '+15551234567', goal: 'Test' },
+    });
+    assert.notEqual(placed.result.isError, true, placed.result.content[0].text);
+    const placedBody = JSON.parse(placed.result.content[0].text);
+    assert.equal(placedBody.status, 'in_progress');
+    assert.equal(placedBody.callId, 'abc123');
+    assert.equal(placedBody.callSid, 'CA0123456789abcdef');
+    await mcp.close();
+
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    assert.ok(
+      fs.existsSync(survivedMarkerPath),
+      'fake call process died after the tool returned'
+    );
   }
 
   console.log('All MCP server tests passed!');
