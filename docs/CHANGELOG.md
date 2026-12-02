@@ -2,6 +2,9 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 Grace after a clean goodbye
+- `end_call` held the playback mark until post-tool audio arrived. The normal sequence is goodbye audio, then `end_call`, then an empty `turnComplete` and nothing else (`fb256ec84b08`: tool at 01:59:08.483, last server content 08.723). `releaseHangupMarkHold` never ran, so the line sat until `hangup_playback_cap` (15s). A grace of `reconnectApologyThresholdMs` (4000, or p95+1000) now starts at `end_call`, including when no later `turnComplete` arrives. An empty post-tool `turnComplete` starts it if it is not already running. Audio inside the grace keeps the current wait for that turn. Otherwise the mark arms and covers the goodbye already in Twilio's queue.
+
 ## 2026-12-02 end_call waits for the post-tool goodbye
 - `end_call` was arming the playback mark after 400ms of silence even when no goodbye audio had been sent. The tool reply "Ending call now." can start another line, and measured turn latency is 2.5–3.5s, so Twilio echoed the empty-queue mark and the hangup fired before that line. `end_call` now waits for a post-tool turn that actually sent audio and then `turnComplete`, plus the 400ms quiet, before the mark. An empty `turnComplete` (the tool turn closing) does not arm it. `HANGUP_PLAYBACK_MAX_MS` still hangs up if that turn never comes. Farewell text with no `end_call` is unchanged.
 - `send_dtmf` and barge-in send `clear`. Twilio echoes a mark for audio that clear discarded. The bridge drops the outstanding mark name first, so that echo cannot hang up. DTMF re-arms a mark after the tones when a hangup is already waiting.

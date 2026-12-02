@@ -1437,4 +1437,110 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   twilioWs.emit('close');
 }
 
+// 20. Goodbye, then end_call, then nothing: grace arms the mark. No 15s cap. Late audio still waits.
+{
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const goodbyeAudio = {
+    serverContent: {
+      outputTranscription: { text: 'Thanks for helping. Have a great day!' },
+      modelTurn: {
+        parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+      },
+      turnComplete: true,
+    },
+  };
+
+  const run = async ({ turnCompleteAfter, audioAfterMs }) => {
+    const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+    twilioWs.readyState = WebSocket.OPEN;
+    const sockets = [];
+    let hangups = 0;
+    let hungAt = 0;
+    const callRecord = {
+      callId: `grace-${turnCompleteAfter}-${audioAfterMs || 0}`,
+      callSid: 'CA_GRACE',
+      goal: 'Say goodbye',
+      context: '',
+      callerName: 'Alex',
+      transcript: [],
+      events: [],
+      errors: [],
+    };
+    const started = Date.now();
+    createGeminiSession({
+      callRecord,
+      apiKey: 'test-key',
+      model: 'gemini-live-test',
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      deafWatchdogMs: 0,
+      goodbyeHangupDelayMs: 20,
+      hangupAudioIdleMs: 20,
+      hangupPlaybackMaxMs: 1500,
+      hangupPostToolGraceMs: 80,
+      onHangupRequested: () => {
+        hangups++;
+        hungAt = Date.now() - started;
+      },
+      createWebSocket: () => {
+        const ws = new MockWebSocket('wss://gemini.test');
+        sockets.push(ws);
+        return ws;
+      },
+    }).attachTwilio(twilioWs);
+
+    twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_GRACE', callSid: 'CA_GRACE' } });
+    const ws = sockets[0];
+    ws.open();
+    ws.receive({ setupComplete: {} });
+    ws.receive(goodbyeAudio);
+    ws.receive({
+      toolCall: {
+        functionCalls: [{ id: 'f', name: 'end_call', args: { reason: 'done', summary: 'All set' } }],
+      },
+    });
+    if (turnCompleteAfter) ws.receive({ serverContent: { turnComplete: true } });
+
+    if (audioAfterMs) {
+      await new Promise((r) => setTimeout(r, audioAfterMs));
+      assert.equal(twilioWs.sent.filter((m) => m.event === 'mark').length, 0, 'Grace must still be open');
+      ws.receive({
+        serverContent: {
+          modelTurn: {
+            parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(hangups, 0, 'Audio inside the grace must not hang up before its turnComplete');
+      assert.equal(callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
+      ws.receive({ serverContent: { turnComplete: true } });
+    }
+
+    await new Promise((r) => setTimeout(r, 150));
+    const mark = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
+    assert.ok(mark, 'Grace arms a playback mark for the queued goodbye');
+    twilioWs.receive({ event: 'mark', streamSid: 'MZ_GRACE', mark: { name: mark.mark.name } });
+    await new Promise((r) => setTimeout(r, 50));
+    twilioWs.emit('close');
+    return { hangups, hungAt, callRecord };
+  };
+
+  const clean = await run({ turnCompleteAfter: true, audioAfterMs: 0 });
+  assert.equal(clean.hangups, 1, 'Clean goodbye hangs up after the grace mark');
+  assert.ok(clean.hungAt < 500, `hangup at ${clean.hungAt}ms should be the grace, not the 1500ms cap`);
+  assert.equal(clean.callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
+  assert.ok(clean.callRecord.events.some((e) => e.type === 'hangup_playback_done'));
+
+  const noTurn = await run({ turnCompleteAfter: false, audioAfterMs: 0 });
+  assert.equal(noTurn.hangups, 1, 'end_call with no later turnComplete still marks after the grace');
+  assert.ok(noTurn.hungAt < 500, `hangup at ${noTurn.hungAt}ms should be the grace, not the cap`);
+  assert.equal(noTurn.callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
+
+  const late = await run({ turnCompleteAfter: true, audioAfterMs: 40 });
+  assert.equal(late.hangups, 1, 'Late goodbye still plays, then the mark');
+  assert.equal(late.callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
+}
+
 console.log('All Gemini bridge tests passed!');

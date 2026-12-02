@@ -144,6 +144,7 @@ export function createGeminiSession({
   goodbyeHangupDelayMs = HANGUP_PLAYBACK_PAD_MS,
   hangupAudioIdleMs = HANGUP_AUDIO_IDLE_MS,
   hangupPlaybackMaxMs = HANGUP_PLAYBACK_MAX_MS,
+  hangupPostToolGraceMs,
   reconnectApologyMs = RECONNECT_APOLOGY_MS,
   onHangupRequested,
   onUpdate,
@@ -169,6 +170,7 @@ export function createGeminiSession({
   // end_call's tool response can start another spoken turn. Do not mark an empty queue before that turn.
   let hangupDeferMark = false;
   let hangupPostToolAudio = false;
+  let hangupGraceTimer = null;
   let geminiWs = null;
   let pendingGeminiWs = null;
   // Sockets we have finished with. Later turnComplete / transcripts on them must not duplicate a flushed turn.
@@ -456,6 +458,11 @@ export function createGeminiSession({
     return timer;
   };
 
+  const clearHangupGrace = () => {
+    if (hangupGraceTimer) clearTimeout(hangupGraceTimer);
+    hangupGraceTimer = null;
+  };
+
   const clearHangupWait = () => {
     if (hangupIdleTimer) clearTimeout(hangupIdleTimer);
     if (hangupPadTimer) clearTimeout(hangupPadTimer);
@@ -464,6 +471,7 @@ export function createGeminiSession({
     hangupPadTimer = null;
     hangupMaxTimer = null;
     hangupMarkWaiting = null;
+    clearHangupGrace();
   };
 
   const fireHangup = () => {
@@ -547,8 +555,29 @@ export function createGeminiSession({
     }
   };
 
+  // No post-tool audio yet. Wait about one normal turn (above p95), then mark the goodbye already queued.
+  const postToolGraceMs = () => {
+    if (Number.isFinite(hangupPostToolGraceMs)) return hangupPostToolGraceMs;
+    return reconnectApologyThresholdMs(reconnectApologyMs, stats.turnLatency?.p95);
+  };
+
+  const armHangupGrace = () => {
+    if (!hangupPending || hangupFired || closed || !hangupDeferMark || hangupPostToolAudio) return;
+    if (hangupGraceTimer) return;
+    const release = () => {
+      hangupGraceTimer = null;
+      if (!hangupPending || hangupFired || closed || !hangupDeferMark || hangupPostToolAudio) return;
+      hangupDeferMark = false;
+      schedulePlaybackMark();
+    };
+    const ms = postToolGraceMs();
+    if (ms <= 0) release();
+    else hangupGraceTimer = armTimer(release, ms);
+  };
+
   const releaseHangupMarkHold = () => {
     if (!hangupDeferMark || !hangupPostToolAudio || hangupFired || closed) return;
+    clearHangupGrace();
     hangupDeferMark = false;
     schedulePlaybackMark();
   };
@@ -609,6 +638,10 @@ export function createGeminiSession({
       hangupDeferMark = true;
       hangupPostToolAudio = false;
       invalidatePlaybackMarks();
+      // Grace from end_call covers a clean goodbye with no later turnComplete. An empty
+      // post-tool turnComplete arms the same timer if it is not already running.
+      clearHangupGrace();
+      armHangupGrace();
       return;
     }
     if (hangupDeferMark) return;
@@ -916,7 +949,10 @@ export function createGeminiSession({
               lastBotAudioAtMs = botFirstMs;
               aiTurnInProgress = true;
               recordTurnLatency(explicitCallerEndAtMs ?? lastCallerInputAtMs, botFirstMs);
-              if (hangupPending && hangupDeferMark) hangupPostToolAudio = true;
+              if (hangupPending && hangupDeferMark) {
+                hangupPostToolAudio = true;
+                clearHangupGrace();
+              }
               // Later goodbye audio invalidates a mark already sent for the previous tail.
               if (hangupPending) schedulePlaybackMark();
             }
@@ -925,6 +961,7 @@ export function createGeminiSession({
 
         if (sc.turnComplete) {
           flushTurn();
+          if (hangupDeferMark && !hangupPostToolAudio) armHangupGrace();
           releaseHangupMarkHold();
         }
       }
