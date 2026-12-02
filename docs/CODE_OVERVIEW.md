@@ -4,6 +4,48 @@ How it is built and where to change things. File-by-file detail in `docs/code/`.
 
 Node.js 20+, ESM, no build step. Deps: `dotenv`, `twilio`, `ws`. Entry points in package.json scripts. Package exports: `presszero/audio` (`src/audio.js`), `presszero/gemini-bridge` (`src/gemini_bridge.js`). The CLI imports that bridge.
 
+## System architecture and data flow
+
+```mermaid
+flowchart LR
+  User["User"]
+  McpClient["MCP client"]
+
+  subgraph Local["Your computer"]
+    Mcp["src/mcp_server.js"]
+    Call["src/call.js<br/>call controller"]
+    User -->|CLI| Call
+    McpClient <-->|"JSON-RPC over stdio"| Mcp
+    Mcp -->|"spawns call.js"| Call
+    Call -->|"starts"| Server["src/server.js<br/>HTTP + WebSocket :8787"]
+    Server -->|"upgrades /media-stream/:callId"| Bridge["src/gemini_bridge.js<br/>live session, tools, transcript"]
+    Audio["src/audio.js<br/>codec conversion + DTMF"]
+    Bridge -->|"record updates"| Persist["saveCallLog"]
+    Call -->|"initial / polled status updates"| Persist
+    Server -->|"status callback updates"| Persist
+    Persist --> Logs[("logs/<timestamp>_<callId>.json<br/>logs/<timestamp>_<callId>.md")]
+    Mcp <-->|"list / read requests + records"| Logs
+    Call -->|"starts or uses public route"| Tunnel["HTTPS/WSS tunnel<br/>Cloudflare, localhost.run, or configured URL"]
+  end
+
+  Call <-->|"Twilio REST: create call, status poll / hangup"| Twilio["Twilio Voice<br/>+ Media Streams"]
+  Twilio -->|"HTTPS: fetch TwiML, post status"| Tunnel
+  Twilio <-->|"WSS: bidirectional 8 kHz μ-law media"| Tunnel
+  Tunnel <-->|"forward to 127.0.0.1:8787"| Server
+  Twilio <-->|"PSTN voice"| Phone["Destination phone<br/>IVR / human"]
+
+  Bridge <-->|"input: 16 kHz PCM<br/>output: 24 kHz PCM, transcripts, tool calls"| Gemini["Gemini Live API"]
+  Audio -.->|"8 kHz μ-law ↔ PCM conversion;<br/>synthesized DTMF frames"| Bridge
+```
+
+The call controller starts the local bridge and a public tunnel (or uses a configured `PUBLIC_URL`), then asks Twilio to dial. When the call is answered, Twilio fetches `/twiml/:callId`; the returned TwiML opens `/media-stream/:callId` through the tunnel. `/status/:callId` callbacks and a Twilio status poll update the call record.
+
+During the call, the bridge relays phone audio to Gemini and Gemini audio back through Twilio. `src/audio.js` converts Twilio's 8 kHz μ-law to Gemini's 16 kHz PCM input and Gemini's 24 kHz PCM output back to 8 kHz μ-law. Gemini tool calls can request synthesized DTMF, change the call phase, label a speaker, or end the call; DTMF is sent as audio on the Twilio media stream.
+
+The bridge and call controller persist the call record atomically as JSON and Markdown under `logs/`. The JSON record includes the supplied goal and context as well as call metadata; the Markdown log contains the goal, transcript, summary, and events. The MCP server starts calls through `src/call.js` and reads these local logs; it does not carry call audio.
+
+For other Node.js apps, `presszero/gemini-bridge` exports `createGeminiBridge` with a caller-provided audio transport, and `presszero/audio` exports the codec and DTMF helpers. This is an optional integration path through the same bridge logic; it does not require the CLI's Twilio server.
+
 | File | What | Change here for |
 |---|---|---|
 | [`src/call.js`](code/call.md) | CLI (`npm run call`): reads .env, starts tunnel (Quick Tunnel, named tunnel, or localhost.run fallback), starts server, places Twilio call, polls status | call flags, tunnel logic, Twilio dial |

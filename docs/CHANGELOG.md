@@ -2,6 +2,9 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 System diagram for call and package flow
+- Added a runtime-accurate overview of CLI/MCP launch, Twilio and tunnel callbacks/media, Gemini audio/tool flow, local call logs, and the optional exported bridge API.
+
 ## 2026-12-02 Package exports for audio and the Gemini bridge
 - `package.json` `exports`: `presszero/audio` and `presszero/gemini-bridge`. Install with `github:MattChanTK/presszero#<ref>` from a Node 20 ESM app.
 - Audio helpers `encodeMulaw`, `decodeMulaw`, `mulawToLinearSample`, `resampleLinear` (factor 2), `resampleBox` (factor 3) are the same math the Twilio/Gemini converters already used.
