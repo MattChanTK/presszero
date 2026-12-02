@@ -1039,4 +1039,95 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.doesNotMatch(slow, /reconnect was seamless/);
 }
 
+// 17. turn_latency: last input transcription, activityEnd wins, one event per bot turn, p50/p95
+{
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const audioMsg = {
+    serverContent: {
+      modelTurn: {
+        parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+      },
+    },
+  };
+
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const callRecord = {
+    callId: 'latency1',
+    callSid: 'CA_LAT',
+    goal: 'Time the reply',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    deafWatchdogMs: 0,
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_LAT', callSid: 'CA_LAT' } });
+  const ws = sockets[0];
+  ws.open();
+  ws.receive({ setupComplete: {} });
+
+  ws.receive(audioMsg);
+  assert.equal(callRecord.events.filter((e) => e.type === 'turn_latency').length, 0);
+
+  ws.receive({ serverContent: { inputTranscription: { text: 'hello' } } });
+  await new Promise((r) => setTimeout(r, 30));
+  ws.receive(audioMsg);
+  ws.receive(audioMsg);
+  const first = callRecord.events.filter((e) => e.type === 'turn_latency');
+  assert.equal(first.length, 1);
+  assert.ok(first[0].gapMs >= 20, `gapMs ${first[0].gapMs} should cover the wait`);
+  assert.equal(Date.parse(first[0].botFirstAudioAt) - Date.parse(first[0].callerEndAt), first[0].gapMs);
+
+  ws.receive({ serverContent: { inputTranscription: { text: 'again' } } });
+  await new Promise((r) => setTimeout(r, 80));
+  ws.receive(audioMsg);
+  const two = callRecord.events.filter((e) => e.type === 'turn_latency');
+  assert.equal(two.length, 2);
+  const gaps = two.map((e) => e.gapMs).sort((a, b) => a - b);
+  assert.equal(callRecord.stats.turnLatency.count, 2);
+  assert.equal(callRecord.stats.turnLatency.p50, gaps[0]);
+  assert.equal(callRecord.stats.turnLatency.p95, gaps[1]);
+  assert.ok(two[1].gapMs > two[0].gapMs);
+
+  ws.receive({ serverContent: { inputTranscription: { text: 'start' } } });
+  await new Promise((r) => setTimeout(r, 15));
+  ws.receive({ serverContent: { activityEnd: {} } });
+  const endAt = Date.now();
+  await new Promise((r) => setTimeout(r, 40));
+  ws.receive({ serverContent: { inputTranscription: { text: ' late fragment' } } });
+  const lateAt = Date.now();
+  ws.receive(audioMsg);
+  const third = callRecord.events.filter((e) => e.type === 'turn_latency').at(-1);
+  const callerEnd = Date.parse(third.callerEndAt);
+  assert.ok(Math.abs(callerEnd - endAt) < 25, `callerEnd ${third.callerEndAt} should be the activityEnd`);
+  assert.ok(Math.abs(callerEnd - endAt) < Math.abs(callerEnd - lateAt));
+  assert.equal(callRecord.stats.turnLatency.count, 3);
+  const sorted = callRecord.events
+    .filter((e) => e.type === 'turn_latency')
+    .map((e) => e.gapMs)
+    .sort((a, b) => a - b);
+  assert.equal(callRecord.stats.turnLatency.p50, sorted[Math.ceil(0.5 * 3) - 1]);
+  assert.equal(callRecord.stats.turnLatency.p95, sorted[Math.ceil(0.95 * 3) - 1]);
+
+  twilioWs.emit('close');
+}
+
 console.log('All Gemini bridge tests passed!');

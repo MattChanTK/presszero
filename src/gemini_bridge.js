@@ -154,6 +154,10 @@ export function createGeminiSession({
   let lastBotAudioAtMs = null;
   let aiTurnInProgress = false;
   let callerNoticedDrop = false;
+  let lastCallerInputAtMs = null;
+  let explicitCallerEndAtMs = null;
+  let turnLatencyRecorded = false;
+  const turnLatencyGaps = [];
   let lastServerActivityMs = 0;
   let watchdogTimer = null;
 
@@ -171,6 +175,7 @@ export function createGeminiSession({
     lastAudioSentAt: null,
     lastServerContentAt: null,
     lastInputTranscriptionAt: null,
+    turnLatency: { count: 0, p50: null, p95: null },
   });
 
   const notifyUpdate = () => {
@@ -234,6 +239,56 @@ export function createGeminiSession({
     currentSpeaker = null;
     currentText = '';
     aiTurnInProgress = false;
+  };
+
+  const noteCallerInput = (atMs) => {
+    if (turnLatencyRecorded) {
+      explicitCallerEndAtMs = null;
+      turnLatencyRecorded = false;
+    }
+    lastCallerInputAtMs = atMs;
+  };
+
+  const noteActivityEnd = (atMs) => {
+    explicitCallerEndAtMs = atMs;
+    if (turnLatencyRecorded) turnLatencyRecorded = false;
+  };
+
+  const latencyPercentile = (sorted, p) => {
+    const rank = Math.ceil((p / 100) * sorted.length) - 1;
+    return sorted[Math.max(0, Math.min(sorted.length - 1, rank))];
+  };
+
+  const recordTurnLatency = (callerEndMs, botFirstMs) => {
+    if (turnLatencyRecorded || callerEndMs == null) return;
+    const gapMs = botFirstMs - callerEndMs;
+    turnLatencyGaps.push(gapMs);
+    const sorted = [...turnLatencyGaps].sort((a, b) => a - b);
+    stats.turnLatency = {
+      count: sorted.length,
+      p50: latencyPercentile(sorted, 50),
+      p95: latencyPercentile(sorted, 95),
+    };
+    callRecord.events.push({
+      time: new Date(botFirstMs).toISOString(),
+      type: 'turn_latency',
+      callerEndAt: new Date(callerEndMs).toISOString(),
+      botFirstAudioAt: new Date(botFirstMs).toISOString(),
+      gapMs,
+    });
+    notifyUpdate();
+    turnLatencyRecorded = true;
+    explicitCallerEndAtMs = null;
+    lastCallerInputAtMs = null;
+  };
+
+  const callerActivityEnded = (sc) => {
+    if (!sc || typeof sc !== 'object') return false;
+    if (sc.activityEnd || sc.activity_end) return true;
+    if (sc.inputTranscription?.finished === true) return true;
+    const vad = sc.voiceActivityDetection || sc.vad;
+    if (!vad || typeof vad !== 'object') return false;
+    return Boolean(vad.activityEnd || vad.event === 'END' || vad.event === 'END_OF_SPEECH');
   };
 
   const noteCallerNoticedDrop = () => {
@@ -662,7 +717,11 @@ export function createGeminiSession({
             cancelHangup('user_spoke');
           }
           appendTranscript('them', sc.inputTranscription.text);
+          if (classifyNonSpeech(sc.inputTranscription.text) == null) {
+            noteCallerInput(Date.now());
+          }
         }
+        if (callerActivityEnded(sc)) noteActivityEnd(Date.now());
         if (sc.outputTranscription?.text) {
           appendTranscript('ai', sc.outputTranscription.text);
           aiTurnInProgress = true;
@@ -678,8 +737,10 @@ export function createGeminiSession({
                 streamSid,
                 media: { payload: mulawB64 },
               });
-              lastBotAudioAtMs = Date.now();
+              const botFirstMs = Date.now();
+              lastBotAudioAtMs = botFirstMs;
               aiTurnInProgress = true;
+              recordTurnLatency(explicitCallerEndAtMs ?? lastCallerInputAtMs, botFirstMs);
             }
           }
         }
