@@ -251,6 +251,7 @@ function listLogs(limit = 10) {
         endReason: data.endReason || data.twilioStatus,
         summary: data.summary || null,
         transcriptTurns: Array.isArray(data.transcript) ? data.transcript.length : 0,
+        errors: Array.isArray(data.errors) ? data.errors.map((e) => (e && e.message) || String(e)) : [],
         mdPath: fullPath.replace(/\.json$/, '.md'),
         jsonPath: fullPath,
       };

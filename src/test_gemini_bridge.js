@@ -9,6 +9,7 @@ import {
   formatTranscriptForResume,
   isFarewellText,
   RECONNECT_APOLOGY_MS,
+  reconnectApologyThresholdMs,
 } from './gemini_bridge.js';
 import { linearToMulawSample } from './audio.js';
 
@@ -256,7 +257,13 @@ for (const sample of [
   loud.writeInt16LE(4000, 0);
   loud.writeInt16LE(-4000, 2);
   assert.equal(computePcm16Rms(loud), 4000);
-  assert.equal(RECONNECT_APOLOGY_MS, 2000);
+  assert.equal(RECONNECT_APOLOGY_MS, 4000);
+  // fb256ec84b08 gaps were 2900 and 3056. Threshold must sit above that p95.
+  assert.equal(reconnectApologyThresholdMs(4000, null), 4000);
+  assert.equal(reconnectApologyThresholdMs(4000, 0), 4000);
+  assert.equal(reconnectApologyThresholdMs(4000, 3056), 4056);
+  assert.equal(reconnectApologyThresholdMs(4000, 5000), 6000);
+  assert.equal(reconnectApologyThresholdMs(7000, 3056), 7000);
 }
 
 // 7. 1007 close -> logs gemini_ws_close, discards resumptionHandle, opens fresh transcript-seeded session, continuation prompt (not speak-first)
@@ -307,6 +314,10 @@ for (const sample of [
   assert.ok(closeEv);
   assert.equal(closeEv.code, 1007);
   assert.equal(closeEv.recovery, 'fresh');
+  assert.ok(
+    callRecord.errors.some((e) => e.source === 'gemini' && e.message.includes('1007')),
+    'Abnormal Gemini close is recorded on the call'
+  );
 
   const ws2 = sockets[1];
   ws2.open();
@@ -330,9 +341,13 @@ for (const sample of [
   assert.doesNotMatch(wake[0].clientContent.turns[0].parts[0].text, /Sorry, I think we got cut off for a second/);
   assert.match(wake[0].clientContent.turns[0].parts[0].text, /Do not re-introduce yourself/);
   assert.match(wake[0].clientContent.turns[0].parts[0].text, /just call end_call and do not apologize/);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /ask them to repeat it/);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /Do not wrap up/);
   assert.doesNotMatch(wake[0].clientContent.turns[0].parts[0].text, /Greet the person/);
   assert.match(sysText, /Sorry, I think we got cut off for a second/);
   assert.match(sysText, /call end_call and do not apologize/);
+  assert.match(sysText, /ask them to repeat it/);
+  assert.match(sysText, /Do not wrap up/);
   assert.match(sysText, /Do not wait for the other party to speak first/);
 
   twilioWs.emit('close');
@@ -446,7 +461,7 @@ for (const sample of [
   twilioWs.emit('close');
 }
 
-// 10. toolCall audio gate + cancellable 2s goodbye hangup (end_call + farewell fallback)
+// 10. toolCall audio gate + goodbye hangup waits for a Twilio playback mark (end_call + farewell fallback)
 {
   const twilioWs = new MockWebSocket('wss://twilio.test/stream');
   twilioWs.readyState = WebSocket.OPEN;
@@ -472,6 +487,7 @@ for (const sample of [
     speakFirstDelayMs: 5000,
     deafWatchdogMs: 0,
     goodbyeHangupDelayMs: 40,
+    hangupAudioIdleMs: 0,
     onHangupRequested: () => {
       hangups++;
     },
@@ -498,27 +514,50 @@ for (const sample of [
   assert.ok(toolResp);
   assert.equal(toolResp.toolResponse.functionResponses[0].name, 'set_speaker_name');
 
-  // end_call cancelled by user speaking before 40ms
+  // end_call does not mark until the post-tool turn finishes. User speech cancels.
   ws1.receive({
     toolCall: {
       functionCalls: [{ id: 'f2', name: 'end_call', args: { reason: 'done', summary: 'All set' } }],
     },
   });
+  assert.equal(
+    twilioWs.sent.filter((m) => m.event === 'mark').length,
+    0,
+    'end_call must not mark an empty queue'
+  );
   ws1.receive({ serverContent: { inputTranscription: { text: 'Wait, not yet' } } });
+  twilioWs.receive({ event: 'mark', streamSid: 'MZ_BYE', mark: { name: 'pz-hangup-1' } });
   await new Promise((r) => setTimeout(r, 70));
   assert.equal(hangups, 0, 'Expected end_call hangup to be cancelled by user speech');
   assert.ok(callRecord.events.some((e) => e.type === 'hangup_cancelled'));
 
-  // AI farewell without end_call also cancelled if user speaks before 40ms
+  // AI farewell without end_call. A DTMF clear echoes the outstanding mark; that echo must not hang up.
   ws1.receive({ serverContent: { outputTranscription: { text: 'Okay, goodbye.' }, turnComplete: true } });
+  const farewellMark = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
+  assert.ok(farewellMark);
+  ws1.receive({
+    toolCall: {
+      functionCalls: [{ id: 'f3', name: 'send_dtmf', args: { digits: '1' } }],
+    },
+  });
+  const afterClear = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
+  assert.notEqual(afterClear.mark.name, farewellMark.mark.name);
+  twilioWs.receive({ event: 'mark', streamSid: 'MZ_BYE', mark: { name: farewellMark.mark.name } });
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(hangups, 0, 'Mark echoed for a cleared buffer must not hang up');
   ws1.receive({ serverContent: { inputTranscription: { text: 'Hold on' } } });
+  twilioWs.receive({ event: 'mark', streamSid: 'MZ_BYE', mark: { name: afterClear.mark.name } });
   await new Promise((r) => setTimeout(r, 70));
   assert.equal(hangups, 0, 'Expected farewell fallback hangup to be cancelled by user speech');
 
-  // AI farewell without interruption -> triggers hangup after 40ms
+  // AI farewell with no interruption hangs up only after Twilio echoes the playback mark, plus pad.
   ws1.receive({ serverContent: { outputTranscription: { text: 'Talk later!' }, turnComplete: true } });
+  const played = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
+  assert.equal(hangups, 0, 'Farewell must not hang up before the playback mark');
+  twilioWs.receive({ event: 'mark', streamSid: 'MZ_BYE', mark: { name: played.mark.name } });
   await new Promise((r) => setTimeout(r, 70));
-  assert.equal(hangups, 1, 'Expected farewell fallback to hang up after silence');
+  assert.equal(hangups, 1, 'Expected farewell fallback to hang up after playback');
+  assert.ok(callRecord.events.some((e) => e.type === 'hangup_playback_done' && e.mark === played.mark.name));
 
   twilioWs.emit('close');
 }
@@ -600,6 +639,11 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     ws2.sent.find((m) => m.clientContent).clientContent.turns[0].parts[0].text,
     /just call end_call and do not apologize/
   );
+  assert.match(
+    ws2.sent.find((m) => m.clientContent).clientContent.turns[0].parts[0].text,
+    /ask them to repeat it/
+  );
+  assert.match(sysText, /ask them to repeat it/);
 
   twilioWs.emit('close');
 }
@@ -630,6 +674,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     speakFirstDelayMs: 5000,
     deafWatchdogMs: 0,
     goodbyeHangupDelayMs: 40,
+    hangupAudioIdleMs: 0,
     onHangupRequested: () => {
       hangups++;
     },
@@ -661,8 +706,16 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   });
   assert.equal(callRecord.transcript.length, 1);
 
+  const played = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
+  assert.ok(played, 'Farewell hangup waits for a playback mark');
+  assert.equal(hangups, 0);
+  twilioWs.receive({
+    event: 'mark',
+    streamSid: 'MZ_BYE_PART',
+    mark: { name: played.mark.name },
+  });
   await new Promise((r) => setTimeout(r, 70));
-  assert.equal(hangups, 1, 'Farewell on drop must hang up');
+  assert.equal(hangups, 1, 'Farewell on drop must hang up after playback');
 
   twilioWs.emit('close');
 }
@@ -771,6 +824,8 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.equal(wake.length, 1);
   assert.match(wake[0].clientContent.turns[0].parts[0].text, /Sorry, I think we got cut off for a second/);
   assert.match(wake[0].clientContent.turns[0].parts[0].text, /just call end_call and do not apologize/);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /ask them to repeat it/);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /Do not wrap up/);
 
   ws1.receive({
     serverContent: { outputTranscription: { text: 'Still working on the quote' }, turnComplete: true },
@@ -978,7 +1033,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     },
   };
 
-  const run = async ({ reconnectApologyMs, waitMs }) => {
+  const run = async ({ reconnectApologyMs, waitMs, p95 = null }) => {
     const twilioWs = new MockWebSocket('wss://twilio.test/stream');
     twilioWs.readyState = WebSocket.OPEN;
     const sockets = [];
@@ -1019,6 +1074,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     ws1.close(1007, Buffer.from('CONTENT_TYPE_AUDIO'));
     const ws2 = sockets[1];
     ws2.open();
+    if (p95 != null) callRecord.stats.turnLatency.p95 = p95;
     if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
     ws2.receive({ setupComplete: {} });
     const wake = ws2.sent.find((m) => m.clientContent);
@@ -1030,13 +1086,22 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.match(quick, /reconnect was seamless/);
   assert.match(quick, /no apology/);
   assert.match(quick, /just call end_call and do not apologize/);
+  assert.match(quick, /ask them to repeat it/);
   assert.doesNotMatch(quick, /Sorry, I think we got cut off for a second/);
 
   const slow = await run({ reconnectApologyMs: 30, waitMs: 50 });
   assert.match(slow, /Sorry, I think we got cut off for a second/);
   assert.match(slow, /noticed a cut-off/);
   assert.match(slow, /just call end_call and do not apologize/);
+  assert.match(slow, /ask them to repeat it/);
+  assert.match(slow, /Do not wrap up/);
   assert.doesNotMatch(slow, /reconnect was seamless/);
+
+  // Gap above the base but under p95+margin must not apologize. 2000 would have.
+  const observed = await run({ reconnectApologyMs: 100, waitMs: 150, p95: 3056 });
+  assert.match(observed, /reconnect was seamless/);
+  assert.match(observed, /ask them to repeat it/);
+  assert.doesNotMatch(observed, /Sorry, I think we got cut off for a second/);
 }
 
 // 17. turn_latency: last input transcription, activityEnd wins, one event per bot turn, p50/p95
@@ -1128,6 +1193,354 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.equal(callRecord.stats.turnLatency.p95, sorted[Math.ceil(0.95 * 3) - 1]);
 
   twilioWs.emit('close');
+}
+
+// 18. Hangup follows Twilio playback, not a fixed timer. Later audio invalidates the mark. Cap if no echo.
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  let hangups = 0;
+  const callRecord = {
+    callId: 'mark1',
+    callSid: 'CA_MARK',
+    goal: 'Say goodbye',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const audioMsg = {
+    serverContent: {
+      modelTurn: {
+        parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+      },
+    },
+  };
+
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    deafWatchdogMs: 0,
+    goodbyeHangupDelayMs: 25,
+    hangupAudioIdleMs: 80,
+    hangupPlaybackMaxMs: 5000,
+    onHangupRequested: () => {
+      hangups++;
+    },
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_MARK', callSid: 'CA_MARK' } });
+  const ws = sockets[0];
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({
+    toolCall: {
+      functionCalls: [{ id: 'f', name: 'end_call', args: { reason: 'done', summary: 'All set' } }],
+    },
+  });
+  const mediaBefore = twilioWs.sent.filter((m) => m.event === 'media').length;
+  ws.receive(audioMsg);
+  assert.equal(
+    twilioWs.sent.filter((m) => m.event === 'media').length,
+    mediaBefore + 1,
+    'end_call must not drop later bot audio'
+  );
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'mark').length, 0, 'Idle waits out trailing audio');
+  assert.equal(hangups, 0, 'Pad alone must not hang up before playback');
+
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(
+    twilioWs.sent.filter((m) => m.event === 'mark').length,
+    0,
+    'No mark before the post-tool turnComplete'
+  );
+  ws.receive({ serverContent: { turnComplete: true } });
+
+  await new Promise((r) => setTimeout(r, 110));
+  const first = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
+  assert.ok(first, 'Playback mark is sent after the post-tool turn goes quiet');
+
+  ws.receive(audioMsg);
+  await new Promise((r) => setTimeout(r, 30));
+  twilioWs.receive({ event: 'mark', streamSid: 'MZ_MARK', mark: { name: first.mark.name } });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(hangups, 0, 'Stale playback mark must not hang up');
+
+  await new Promise((r) => setTimeout(r, 50));
+  const second = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
+  assert.notEqual(second.mark.name, first.mark.name);
+  twilioWs.receive({ event: 'mark', streamSid: 'MZ_MARK', mark: { name: second.mark.name } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(hangups, 1, 'Hang up after the latest playback mark and the pad');
+  assert.ok(callRecord.events.some((e) => e.type === 'hangup_playback_done' && e.mark === second.mark.name));
+
+  twilioWs.emit('close');
+}
+
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  let hangups = 0;
+  const callRecord = {
+    callId: 'mark-cap',
+    callSid: 'CA_MARK_CAP',
+    goal: 'Say goodbye',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    deafWatchdogMs: 0,
+    goodbyeHangupDelayMs: 5000,
+    hangupAudioIdleMs: 5000,
+    hangupPlaybackMaxMs: 40,
+    onHangupRequested: () => {
+      hangups++;
+    },
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_CAP', callSid: 'CA_MARK_CAP' } });
+  const ws = sockets[0];
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({
+    toolCall: {
+      functionCalls: [{ id: 'f', name: 'end_call', args: { reason: 'done', summary: 'All set' } }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hangups, 0);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(hangups, 1, 'Playback cap hangs up when the mark never returns');
+  assert.ok(callRecord.events.some((e) => e.type === 'hangup_playback_cap'));
+  assert.ok(!callRecord.events.some((e) => e.type === 'hangup_playback_done'));
+
+  twilioWs.emit('close');
+}
+
+// 19. Goodbye audio about 1s after end_call still plays. An early mark echo must not hang up.
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  let hangups = 0;
+  const callRecord = {
+    callId: 'mark-late',
+    callSid: 'CA_MARK_LATE',
+    goal: 'Say goodbye',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const audioMsg = {
+    serverContent: {
+      modelTurn: {
+        parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+      },
+    },
+  };
+
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    deafWatchdogMs: 0,
+    goodbyeHangupDelayMs: 30,
+    hangupAudioIdleMs: 40,
+    hangupPlaybackMaxMs: 8000,
+    onHangupRequested: () => {
+      hangups++;
+    },
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_LATE', callSid: 'CA_MARK_LATE' } });
+  const ws = sockets[0];
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({
+    toolCall: {
+      functionCalls: [{ id: 'f', name: 'end_call', args: { reason: 'done', summary: 'All set' } }],
+    },
+  });
+  // Tool turn closes with no audio. That must not arm a mark.
+  ws.receive({ serverContent: { turnComplete: true } });
+  await new Promise((r) => setTimeout(r, 120));
+  const early = twilioWs.sent.filter((m) => m.event === 'mark');
+  for (const mark of early) {
+    twilioWs.receive({ event: 'mark', streamSid: 'MZ_LATE', mark: { name: mark.mark.name } });
+  }
+  assert.equal(early.length, 0, 'Empty post-tool turnComplete must not mark');
+  assert.equal(hangups, 0);
+
+  await new Promise((r) => setTimeout(r, 1000));
+  const mediaBefore = twilioWs.sent.filter((m) => m.event === 'media').length;
+  ws.receive(audioMsg);
+  assert.equal(
+    twilioWs.sent.filter((m) => m.event === 'media').length,
+    mediaBefore + 1,
+    'Goodbye audio after end_call must reach Twilio'
+  );
+  assert.equal(hangups, 0, 'Hangup must wait for the goodbye turn, not the idle after end_call');
+  for (const mark of twilioWs.sent.filter((m) => m.event === 'mark')) {
+    twilioWs.receive({ event: 'mark', streamSid: 'MZ_LATE', mark: { name: mark.mark.name } });
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(hangups, 0, 'Mark before turnComplete must not hang up');
+
+  ws.receive({ serverContent: { turnComplete: true } });
+  await new Promise((r) => setTimeout(r, 70));
+  const played = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
+  assert.ok(played, 'Mark is armed after the goodbye turn completes and goes quiet');
+  twilioWs.receive({ event: 'mark', streamSid: 'MZ_LATE', mark: { name: played.mark.name } });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(hangups, 1, 'Hang up after the goodbye playback mark');
+
+  twilioWs.emit('close');
+}
+
+// 20. Goodbye, then end_call, then nothing: grace arms the mark. No 15s cap. Late audio still waits.
+{
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const goodbyeAudio = {
+    serverContent: {
+      outputTranscription: { text: 'Thanks for helping. Have a great day!' },
+      modelTurn: {
+        parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+      },
+      turnComplete: true,
+    },
+  };
+
+  const run = async ({ turnCompleteAfter, audioAfterMs }) => {
+    const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+    twilioWs.readyState = WebSocket.OPEN;
+    const sockets = [];
+    let hangups = 0;
+    let hungAt = 0;
+    const callRecord = {
+      callId: `grace-${turnCompleteAfter}-${audioAfterMs || 0}`,
+      callSid: 'CA_GRACE',
+      goal: 'Say goodbye',
+      context: '',
+      callerName: 'Alex',
+      transcript: [],
+      events: [],
+      errors: [],
+    };
+    const started = Date.now();
+    createGeminiSession({
+      callRecord,
+      apiKey: 'test-key',
+      model: 'gemini-live-test',
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      deafWatchdogMs: 0,
+      goodbyeHangupDelayMs: 20,
+      hangupAudioIdleMs: 20,
+      hangupPlaybackMaxMs: 1500,
+      hangupPostToolGraceMs: 80,
+      onHangupRequested: () => {
+        hangups++;
+        hungAt = Date.now() - started;
+      },
+      createWebSocket: () => {
+        const ws = new MockWebSocket('wss://gemini.test');
+        sockets.push(ws);
+        return ws;
+      },
+    }).attachTwilio(twilioWs);
+
+    twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_GRACE', callSid: 'CA_GRACE' } });
+    const ws = sockets[0];
+    ws.open();
+    ws.receive({ setupComplete: {} });
+    ws.receive(goodbyeAudio);
+    ws.receive({
+      toolCall: {
+        functionCalls: [{ id: 'f', name: 'end_call', args: { reason: 'done', summary: 'All set' } }],
+      },
+    });
+    if (turnCompleteAfter) ws.receive({ serverContent: { turnComplete: true } });
+
+    if (audioAfterMs) {
+      await new Promise((r) => setTimeout(r, audioAfterMs));
+      assert.equal(twilioWs.sent.filter((m) => m.event === 'mark').length, 0, 'Grace must still be open');
+      ws.receive({
+        serverContent: {
+          modelTurn: {
+            parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(hangups, 0, 'Audio inside the grace must not hang up before its turnComplete');
+      assert.equal(callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
+      ws.receive({ serverContent: { turnComplete: true } });
+    }
+
+    await new Promise((r) => setTimeout(r, 150));
+    const mark = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
+    assert.ok(mark, 'Grace arms a playback mark for the queued goodbye');
+    twilioWs.receive({ event: 'mark', streamSid: 'MZ_GRACE', mark: { name: mark.mark.name } });
+    await new Promise((r) => setTimeout(r, 50));
+    twilioWs.emit('close');
+    return { hangups, hungAt, callRecord };
+  };
+
+  const clean = await run({ turnCompleteAfter: true, audioAfterMs: 0 });
+  assert.equal(clean.hangups, 1, 'Clean goodbye hangs up after the grace mark');
+  assert.ok(clean.hungAt < 500, `hangup at ${clean.hungAt}ms should be the grace, not the 1500ms cap`);
+  assert.equal(clean.callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
+  assert.ok(clean.callRecord.events.some((e) => e.type === 'hangup_playback_done'));
+
+  const noTurn = await run({ turnCompleteAfter: false, audioAfterMs: 0 });
+  assert.equal(noTurn.hangups, 1, 'end_call with no later turnComplete still marks after the grace');
+  assert.ok(noTurn.hungAt < 500, `hangup at ${noTurn.hungAt}ms should be the grace, not the cap`);
+  assert.equal(noTurn.callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
+
+  const late = await run({ turnCompleteAfter: true, audioAfterMs: 40 });
+  assert.equal(late.hangups, 1, 'Late goodbye still plays, then the mark');
+  assert.equal(late.callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
 }
 
 console.log('All Gemini bridge tests passed!');

@@ -10,4 +10,5 @@ One name per thing, so a bug report, ticket or chat can point at it without a sc
 | Call log | Live Markdown + JSON transcript in `logs/<timestamp>_<callId>.*` | src/gemini_bridge.js |
 | Hold music | Collapsed into one `*(Hold music)*` caption in call logs | src/gemini_bridge.js |
 | Bridge | The local relay between Twilio Media Streams and Gemini Live | src/gemini_bridge.js |
+| Playback mark | Twilio Media Streams `mark` the bridge sends after goodbye audio; hangup waits for Twilio to echo it, then a short pad | src/gemini_bridge.js |
 | Tunnel | Public HTTPS route Twilio uses to reach the local server (Cloudflare or localhost.run) | src/call.js |
