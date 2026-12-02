@@ -73,7 +73,7 @@ export function buildSystemPrompt({ goal, context, callerName = 'the caller', re
     `- If the rep asks for information you do not have or asks to bind/pay, politely say you will confirm with ${callerName} and follow up later.`,
     '- Once you have all the requested numbers/answers (or hit a dead end), thank the rep politely, say goodbye, and IMMEDIATELY call the `end_call` tool with a clear summary of everything learned.',
     resumeTranscript
-      ? `\n## Conversation So Far (Reconnected — continue naturally, do NOT re-introduce yourself)\nThe line is already up. Continue immediately from the transcript below and finish a cut-off sentence if you had one. Do not wait for the other party to speak first.\n${resumeTranscript}`
+      ? `\n## Conversation So Far (Reconnected — continue naturally, do NOT re-introduce yourself)\nThe line is already up. Start with a short natural apology that you got cut off, such as "Sorry, I think we got cut off for a second", then continue from the transcript and finish a cut-off sentence if you had one. Do not re-introduce yourself. Do not wait for the other party to speak first. If you already said goodbye, call end_call and do not apologize.\n${resumeTranscript}`
       : '',
   ].join('\n');
 }
@@ -337,7 +337,7 @@ export function createGeminiSession({
             role: 'user',
             parts: [
               {
-                text: 'The call reconnected. Continue from the conversation so far and respond now. If you were cut off, finish that thought. Do not re-introduce yourself. If you already said goodbye, call end_call.',
+                text: 'The call reconnected. Start by saying a short natural apology like "Sorry, I think we got cut off for a second", then continue from the conversation and finish a cut-off thought. Do not re-introduce yourself. If you already said goodbye, just call end_call and do not apologize.',
               },
             ],
           },

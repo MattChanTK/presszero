@@ -323,8 +323,12 @@ for (const sample of [
   const wake = ws2.sent.filter((m) => m.clientContent);
   assert.equal(wake.length, 1);
   assert.equal(wake[0].clientContent.turnComplete, true);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /reconnected/i);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /Sorry, I think we got cut off for a second/);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /Do not re-introduce yourself/);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /just call end_call and do not apologize/);
   assert.doesNotMatch(wake[0].clientContent.turns[0].parts[0].text, /Greet the person/);
+  assert.match(sysText, /Sorry, I think we got cut off for a second/);
+  assert.match(sysText, /call end_call and do not apologize/);
   assert.match(sysText, /Do not wait for the other party to speak first/);
 
   twilioWs.emit('close');
@@ -571,6 +575,8 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   ws2.open();
   const sysText = ws2.sent[0].setup.systemInstruction.parts[0].text;
   assert.match(sysText, /AI: The premium is fifty/);
+  assert.match(sysText, /Sorry, I think we got cut off for a second/);
+  assert.match(sysText, /call end_call and do not apologize/);
   assert.match(sysText, /Do not wait for the other party to speak first/);
 
   const frameB64 = Buffer.alloc(160, linearToMulawSample(100)).toString('base64');
@@ -581,7 +587,14 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     m.realtimeInput?.audio ? 'audio' : m.clientContent ? 'wake' : m.setup ? 'setup' : 'other'
   );
   assert.deepEqual(kinds, ['setup', 'audio', 'wake']);
-  assert.match(ws2.sent.find((m) => m.clientContent).clientContent.turns[0].parts[0].text, /reconnected/i);
+  assert.match(
+    ws2.sent.find((m) => m.clientContent).clientContent.turns[0].parts[0].text,
+    /Sorry, I think we got cut off for a second/
+  );
+  assert.match(
+    ws2.sent.find((m) => m.clientContent).clientContent.turns[0].parts[0].text,
+    /just call end_call and do not apologize/
+  );
 
   twilioWs.emit('close');
 }
@@ -751,7 +764,8 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   ws2.receive({ setupComplete: {} });
   const wake = ws2.sent.filter((m) => m.clientContent);
   assert.equal(wake.length, 1);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /reconnected/i);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /Sorry, I think we got cut off for a second/);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /just call end_call and do not apologize/);
 
   ws1.receive({
     serverContent: { outputTranscription: { text: 'Still working on the quote' }, turnComplete: true },
