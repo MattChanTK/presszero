@@ -32,7 +32,7 @@ flowchart LR
 ## Prerequisites
 
 1. **Node.js 20+**
-2. **Google AI Studio API Key** ([aistudio.google.com/apikey](https://aistudio.google.com/apikey)) with access to `gemini-2.5-flash-native-audio-latest`.
+2. **Google AI Studio API Key** ([aistudio.google.com/apikey](https://aistudio.google.com/apikey)) with access to `gemini-3.8-live`.
 3. **Twilio Account** ([console.twilio.com](https://console.twilio.com)):
    - **Upgrade from Free Trial** if you want to dial arbitrary numbers (Trial accounts only allow calling Verified Caller IDs and restrict call parameters).
    - Complete Twilio's **Trust Hub Primary Compliance Profile** if prompted for newly upgraded accounts.
@@ -98,7 +98,7 @@ node src/call.js \
 | `--context-file <path>` | Path to a Markdown/text brief file | — |
 | `--caller-name <name>` | Name the AI is calling on behalf of | `CALLER_NAME` or `"the caller"` |
 | `--voice <name>` | Gemini Live voice (`Charon`, `Kore`, `Aoede`, `Puck`, `Fenrir`) | `GEMINI_VOICE` or `Charon` |
-| `--model <name>` | Gemini Live model | `gemini-2.5-flash-native-audio-latest` |
+| `--model <name>` | Gemini Live model | `gemini-3.8-live` |
 | `--max-minutes <num>` | Safety hangup timeout in minutes | `30` |
 | `--public-url <url>` | Custom public HTTPS URL (skips `cloudflared`) | `PUBLIC_URL` or auto-tunnel |
 | `--dry-run` | Validate config & print system prompt without dialing | `false` |

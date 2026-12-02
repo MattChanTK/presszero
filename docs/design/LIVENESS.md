@@ -165,7 +165,7 @@ Live calls (fun call, fault injection, another Air Canada hold) still need Matth
 
 ## 9. Deviations from the original proposal
 
-- Calls and the spike share `DEFAULT_GEMINI_LIVE_MODEL` in `src/config.js` (`gemini-2.5-flash-native-audio-latest`). `GEMINI_LIVE_MODEL` overrides both. `gemini-3*` still omits `thinkingBudget` when that model is selected.
+- Default model is `gemini-3.8-live`, not `gemini-2.5-flash-native-audio-latest`. The spike uses `GEMINI_LIVE_MODEL` or that default. The original spike target was the native-audio preview.
 - Server turn signals count as activity with `via: 'turn'`. An intentional silent `turnComplete` is the model answering, not a freeze. The proposal listed `via` as audio, transcript, or tool.
 - After a probe timeout the `probeMinGapMs` token gap is cleared. The new session is probed after `probeAfterMs`. Otherwise a deaf fresh session would wait 20s. The gap still limits probes that the model is answering.
 - A check-in nudge with no model activity for `probeAckMs` is a `probe_timeout`. The proposal left that wait unbounded.
