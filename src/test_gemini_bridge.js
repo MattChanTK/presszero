@@ -8,6 +8,7 @@ import {
   createGeminiSession,
   formatTranscriptForResume,
   isFarewellText,
+  RECONNECT_APOLOGY_MS,
 } from './gemini_bridge.js';
 import { linearToMulawSample } from './audio.js';
 
@@ -255,6 +256,7 @@ for (const sample of [
   loud.writeInt16LE(4000, 0);
   loud.writeInt16LE(-4000, 2);
   assert.equal(computePcm16Rms(loud), 4000);
+  assert.equal(RECONNECT_APOLOGY_MS, 2000);
 }
 
 // 7. 1007 close -> logs gemini_ws_close, discards resumptionHandle, opens fresh transcript-seeded session, continuation prompt (not speak-first)
@@ -323,7 +325,9 @@ for (const sample of [
   const wake = ws2.sent.filter((m) => m.clientContent);
   assert.equal(wake.length, 1);
   assert.equal(wake[0].clientContent.turnComplete, true);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /Sorry, I think we got cut off for a second/);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /reconnect was seamless/);
+  assert.match(wake[0].clientContent.turns[0].parts[0].text, /no apology/);
+  assert.doesNotMatch(wake[0].clientContent.turns[0].parts[0].text, /Sorry, I think we got cut off for a second/);
   assert.match(wake[0].clientContent.turns[0].parts[0].text, /Do not re-introduce yourself/);
   assert.match(wake[0].clientContent.turns[0].parts[0].text, /just call end_call and do not apologize/);
   assert.doesNotMatch(wake[0].clientContent.turns[0].parts[0].text, /Greet the person/);
@@ -382,6 +386,7 @@ for (const sample of [
 
   ws2.receive({ setupComplete: {} });
   assert.equal(ws1.readyState, WebSocket.CLOSED, 'oldWs must close after replacement setupComplete');
+  assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0, 'goAway swap must not apologize or wake');
 
   twilioWs.emit('close');
 }
@@ -959,6 +964,79 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.equal(callRecord.endReason, 'gemini_unrecoverable');
   assert.equal(callRecord.events.filter((e) => e.type === 'bridge_hangup').length, 1);
   assert.equal(callRecord.events.filter((e) => e.type === 'gemini_deaf_watchdog').length, 9);
+}
+
+// 16. Apology only when the drop is noticeable: cut-off turn, or bot-audio gap over the threshold
+{
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const botAudio = {
+    serverContent: {
+      outputTranscription: { text: 'The premium is fifty.' },
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+      turnComplete: true,
+    },
+  };
+
+  const run = async ({ reconnectApologyMs, waitMs }) => {
+    const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+    twilioWs.readyState = WebSocket.OPEN;
+    const sockets = [];
+    const callRecord = {
+      callId: `apology-${waitMs}`,
+      callSid: 'CA_APOL',
+      goal: 'Get a quote',
+      context: '',
+      callerName: 'Alex',
+      transcript: [],
+      events: [],
+      errors: [],
+    };
+    createGeminiSession({
+      callRecord,
+      apiKey: 'test-key',
+      model: 'gemini-live-test',
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      deafWatchdogMs: 0,
+      reconnectApologyMs,
+      createWebSocket: () => {
+        const ws = new MockWebSocket('wss://gemini.test');
+        sockets.push(ws);
+        return ws;
+      },
+    }).attachTwilio(twilioWs);
+
+    twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_APOL', callSid: 'CA_APOL' } });
+    const ws1 = sockets[0];
+    ws1.open();
+    ws1.receive({ setupComplete: {} });
+    ws1.receive(botAudio);
+    assert.equal(callRecord.transcript.length, 1);
+    const heard = twilioWs.sent.filter((m) => m.event === 'media');
+    assert.equal(heard.length, 1, 'Bot audio must reach Twilio to start the gap clock');
+
+    ws1.close(1007, Buffer.from('CONTENT_TYPE_AUDIO'));
+    const ws2 = sockets[1];
+    ws2.open();
+    if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
+    ws2.receive({ setupComplete: {} });
+    const wake = ws2.sent.find((m) => m.clientContent);
+    twilioWs.emit('close');
+    return wake.clientContent.turns[0].parts[0].text;
+  };
+
+  const quick = await run({ reconnectApologyMs: RECONNECT_APOLOGY_MS, waitMs: 0 });
+  assert.match(quick, /reconnect was seamless/);
+  assert.match(quick, /no apology/);
+  assert.match(quick, /just call end_call and do not apologize/);
+  assert.doesNotMatch(quick, /Sorry, I think we got cut off for a second/);
+
+  const slow = await run({ reconnectApologyMs: 30, waitMs: 50 });
+  assert.match(slow, /Sorry, I think we got cut off for a second/);
+  assert.match(slow, /noticed a cut-off/);
+  assert.match(slow, /just call end_call and do not apologize/);
+  assert.doesNotMatch(slow, /reconnect was seamless/);
 }
 
 console.log('All Gemini bridge tests passed!');

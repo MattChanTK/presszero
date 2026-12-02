@@ -8,6 +8,9 @@ import {
 const GEMINI_LIVE_WS_URL =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 
+// Caller-noticeable silence: last bot audio frame sent to Twilio until the fresh session can speak.
+export const RECONNECT_APOLOGY_MS = 2000;
+
 /**
  * Format recent transcript turns into a compact text block for seeding a fresh
  * Gemini Live session after an unexpected 1007/1011 drop.
@@ -73,7 +76,7 @@ export function buildSystemPrompt({ goal, context, callerName = 'the caller', re
     `- If the rep asks for information you do not have or asks to bind/pay, politely say you will confirm with ${callerName} and follow up later.`,
     '- Once you have all the requested numbers/answers (or hit a dead end), thank the rep politely, say goodbye, and IMMEDIATELY call the `end_call` tool with a clear summary of everything learned.',
     resumeTranscript
-      ? `\n## Conversation So Far (Reconnected — continue naturally, do NOT re-introduce yourself)\nThe line is already up. Start with a short natural apology that you got cut off, such as "Sorry, I think we got cut off for a second", then continue from the transcript and finish a cut-off sentence if you had one. Do not re-introduce yourself. Do not wait for the other party to speak first. If you already said goodbye, call end_call and do not apologize.\n${resumeTranscript}`
+      ? `\n## Conversation So Far (Reconnected — continue naturally, do NOT re-introduce yourself)\nThe line is already up. If you are told the caller noticed a cut-off, start with a short natural apology such as "Sorry, I think we got cut off for a second", then continue from the transcript and finish a cut-off sentence if you had one. If you are told the reconnect was seamless, continue with no apology and do not mention the drop. Do not re-introduce yourself. Do not wait for the other party to speak first. If you already said goodbye, call end_call and do not apologize.\n${resumeTranscript}`
       : '',
   ].join('\n');
 }
@@ -112,6 +115,7 @@ export function createGeminiSession({
   deafWatchdogMs = 8000,
   speechRmsThreshold = 350,
   goodbyeHangupDelayMs = 2000,
+  reconnectApologyMs = RECONNECT_APOLOGY_MS,
   onHangupRequested,
   onUpdate,
   onFinished,
@@ -147,6 +151,9 @@ export function createGeminiSession({
   let speakFirstTriggered = false;
   let sawAnyTurnActivity = false;
   let activeSpeechSinceMs = null;
+  let lastBotAudioAtMs = null;
+  let aiTurnInProgress = false;
+  let callerNoticedDrop = false;
   let lastServerActivityMs = 0;
   let watchdogTimer = null;
 
@@ -226,6 +233,11 @@ export function createGeminiSession({
     }
     currentSpeaker = null;
     currentText = '';
+    aiTurnInProgress = false;
+  };
+
+  const noteCallerNoticedDrop = () => {
+    if (aiTurnInProgress) callerNoticedDrop = true;
   };
 
   const appendTranscript = (speaker, delta) => {
@@ -327,19 +339,18 @@ export function createGeminiSession({
 
   // Fresh sessions have no VAD history. A continuation turn makes the model speak
   // without waiting for a new utterance (speak-first is only for the initial greeting).
-  const sendFreshResumeWake = () => {
+  const sendFreshResumeWake = (apologize) => {
     if (closed || hangupPending || !geminiReady) return;
     cancelSpeakFirst();
+    const text = apologize
+      ? 'The caller noticed a cut-off. Start by saying a short natural apology like "Sorry, I think we got cut off for a second", then continue from the conversation and finish a cut-off thought. Do not re-introduce yourself. If you already said goodbye, just call end_call and do not apologize.'
+      : 'The reconnect was seamless. Continue from the conversation with no apology and do not mention a drop. Do not re-introduce yourself. If you already said goodbye, just call end_call and do not apologize.';
     sendToGemini({
       clientContent: {
         turns: [
           {
             role: 'user',
-            parts: [
-              {
-                text: 'The call reconnected. Start by saying a short natural apology like "Sorry, I think we got cut off for a second", then continue from the conversation and finish a cut-off thought. Do not re-introduce yourself. If you already said goodbye, just call end_call and do not apologize.',
-              },
-            ],
+            parts: [{ text }],
           },
         ],
         turnComplete: true,
@@ -588,7 +599,11 @@ export function createGeminiSession({
           console.log(`[CALL ${callRecord.callId}] Gemini Live session ${label} (${model}, voice=${voice})`);
           flushPendingAudio();
           if (mode === 'fresh' && (callRecord.transcript.length > 0 || sawAnyTurnActivity)) {
-            sendFreshResumeWake();
+            const gapMs = lastBotAudioAtMs == null ? 0 : Date.now() - lastBotAudioAtMs;
+            const apologize =
+              callerNoticedDrop || (lastBotAudioAtMs != null && gapMs > reconnectApologyMs);
+            callerNoticedDrop = false;
+            sendFreshResumeWake(apologize);
           } else {
             maybeScheduleSpeakFirst();
           }
@@ -650,6 +665,7 @@ export function createGeminiSession({
         }
         if (sc.outputTranscription?.text) {
           appendTranscript('ai', sc.outputTranscription.text);
+          aiTurnInProgress = true;
         }
 
         const parts = sc.modelTurn?.parts || [];
@@ -662,6 +678,8 @@ export function createGeminiSession({
                 streamSid,
                 media: { payload: mulawB64 },
               });
+              lastBotAudioAtMs = Date.now();
+              aiTurnInProgress = true;
             }
           }
         }
@@ -767,6 +785,7 @@ export function createGeminiSession({
       if (ws !== geminiWs) return;
       retiredSockets.add(ws);
       // Partial turn must hit the transcript before resume context or the hangup decision.
+      noteCallerNoticedDrop();
       flushTurn();
       if (geminiWs === ws) geminiWs = null;
       if (closed) return;
@@ -830,6 +849,7 @@ export function createGeminiSession({
       if (silentMs < deafWatchdogMs) return;
 
       // Flush before the fresh session's open handler builds resume context.
+      noteCallerNoticedDrop();
       flushTurn();
       if (closed) return;
       const hangingUp = hangupPending;
