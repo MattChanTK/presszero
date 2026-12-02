@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import twilio from 'twilio';
 import { startBridgeServer, saveCallLog } from './server.js';
 import {
+  DEFAULT_GEMINI_LANGUAGE,
   DEFAULT_GEMINI_LIVE_MODEL,
   DEFAULT_GEMINI_VOICE,
   DEFAULT_MAX_MINUTES,
@@ -41,6 +42,7 @@ Options:
   --context-file <path> File containing reference facts (only shared if asked)
   --caller-name <name>  Name the AI is calling on behalf of (default: env CALLER_NAME or "the caller")
   --voice <name>        Gemini Live voice (default: env GEMINI_VOICE or Charon)
+  --language <bcp47>    Caller language (default: env GEMINI_LANGUAGE or en-US)
   --model <name>        Gemini Live model (default: env GEMINI_LIVE_MODEL)
   --max-minutes <num>   Safety hangup timeout in minutes (default: 30)
   --public-url <url>    Override PUBLIC_URL (skips auto cloudflared tunnel)
@@ -177,6 +179,7 @@ async function main() {
   const twilioFrom = process.env.TWILIO_FROM_NUMBER;
   const model = args.model || process.env.GEMINI_LIVE_MODEL || DEFAULT_GEMINI_LIVE_MODEL;
   const voice = args.voice || process.env.GEMINI_VOICE || DEFAULT_GEMINI_VOICE;
+  const language = args.language || process.env.GEMINI_LANGUAGE || DEFAULT_GEMINI_LANGUAGE;
   const port = Number(process.env.PORT || DEFAULT_PORT);
   const maxMinutes = Number(args['max-minutes'] || DEFAULT_MAX_MINUTES);
   const callerName = args['caller-name'] || process.env.CALLER_NAME || 'the caller';
@@ -186,12 +189,12 @@ async function main() {
     console.log('=== DRY RUN ===');
     console.log(`To: ${args.to}`);
     console.log(`From: ${twilioFrom || '(not set)'}`);
-    console.log(`Model: ${model} | Voice: ${voice}`);
+    console.log(`Model: ${model} | Voice: ${voice} | Language: ${language}`);
     console.log(`GEMINI_API_KEY: ${geminiApiKey ? 'set' : 'MISSING'}`);
     console.log(`TWILIO_ACCOUNT_SID: ${twilioSid ? 'set' : 'MISSING'}`);
     console.log(`TWILIO_AUTH_TOKEN: ${twilioToken ? 'set' : 'MISSING'}`);
     console.log('\n--- System Prompt ---\n');
-    console.log(buildSystemPrompt({ goal: args.goal, context, callerName }));
+    console.log(buildSystemPrompt({ goal: args.goal, context, callerName, language }));
     return;
   }
 
@@ -225,6 +228,7 @@ async function main() {
     context,
     model,
     voice,
+    language,
     startedAt: new Date().toISOString(),
     connectedAt: null,
     endedAt: null,
@@ -246,6 +250,7 @@ async function main() {
     geminiApiKey,
     model,
     voice,
+    language,
     twilioClient,
     callsMap,
     onCallDone: (record, paths) => {

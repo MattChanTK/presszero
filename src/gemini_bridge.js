@@ -4,6 +4,7 @@ import {
   geminiPcm24kToTwilioMulaw8k,
   synthesizeDtmfMulawChunks,
 } from './audio.js';
+import { DEFAULT_GEMINI_LANGUAGE } from './config.js';
 import {
   createLiveness,
   isBracketOnlyText,
@@ -139,7 +140,12 @@ export function buildSystemPrompt({
   resumeTranscript = '',
   phase = '',
   resuming = false,
+  language = DEFAULT_GEMINI_LANGUAGE,
 }) {
+  const speaksEnglish = String(language || DEFAULT_GEMINI_LANGUAGE).toLowerCase().startsWith('en');
+  const languageRule = speaksEnglish
+    ? '- The other person speaks English unless the goal or context says otherwise. Understand them as English. A transcript in another language is a bad guess, not a language switch. Answer in English.'
+    : `- The other person speaks ${language} unless the goal or context says otherwise. Understand them as ${language}. Answer in ${language}.`;
   return [
     `You are a polite, concise, natural-sounding AI assistant making a phone call on behalf of ${callerName}.`,
     '',
@@ -153,8 +159,11 @@ export function buildSystemPrompt({
     '- If you reach an automated phone tree (IVR), listen for the right option and call the `send_dtmf` tool with the exact digits (or speak clearly if it asks for voice input).',
     '- When you are put on hold or in a queue, call `set_phase` with `hold`, then say nothing at all. Never write or say bracketed text such as [On hold].',
     '- Call `set_phase` with `human` the moment a live person speaks to you. Call it with `ivr` when an automated menu returns.',
-    '- If the other person interrupts you, do not repeat the cut-off sentence. If you need to show you stopped, say a short natural "oh sorry, go ahead", then answer what they just said.',
-    '- If a live person goes quiet, check in naturally in your own short words. Never repeat a check-in you already said. Vary it ("you still with me?", "hello?", "did I lose you?"). If the bridge asks you to check in, follow that note and say only the check-in. If it asks you to end the call, say a brief goodbye and call `end_call`.',
+    languageRule,
+    '- If they interrupt with real words, do not repeat the cut-off sentence. Say a short "oh sorry, go ahead" only when they started a new thought, then answer that. A backchannel or a garbled fragment is not an interruption.',
+    '- A story, explanation, or other long answer is one continuous turn. Do not stop after each sentence. "mhm", "yeah", "ok", and "uh-huh" mean keep going. Do not answer those, and do not pause to ask if they are following.',
+    '- Never say you asked or said something you did not. If you are unsure what was said, ask a plain question.',
+    '- If a live person goes quiet, check in naturally in your own short words. Never repeat a check-in you already said. Vary it ("you still with me?", "hello?", "did I lose you?"). If the bridge asks you to check in, follow that note and say only the check-in. If it asks you to end the call, say a brief goodbye and call `end_call`. After `end_call`, say nothing. Do not announce that the call ended or was terminated.',
     '- Whenever a human representative introduces themselves or you are transferred to a new person, call `set_speaker_name` with their name (e.g. "David", "Nate (Umbrella)") so the transcript labels speakers clearly.',
     '- When a human answers, briefly state who you are calling for and your exact question.',
     '- ONLY share personal details that the rep explicitly asks for. Never volunteer extra info.',
@@ -210,6 +219,7 @@ export function createGeminiSession({
   apiKey,
   model,
   voice,
+  language = DEFAULT_GEMINI_LANGUAGE,
   thinkingBudget = Number(process.env.GEMINI_THINKING_BUDGET ?? -1),
   thinkingLevel = process.env.GEMINI_THINKING_LEVEL || '',
   speakFirstDelayMs = 500,
@@ -263,6 +273,11 @@ export function createGeminiSession({
   // end_call's tool response can start another spoken turn. Do not mark an empty queue before that turn.
   let hangupDeferMark = false;
   let hangupPostToolAudio = false;
+  // Goodbye already queued, or the one post-tool goodbye turn has finished.
+  // Later model audio is narration ("the call has been terminated") and is not sent.
+  let hangupCloseAudioAfterTurn = false;
+  let hangupAwaitingGoodbye = false;
+  let hangupAudioClosed = false;
   let hangupGraceTimer = null;
   let geminiWs = null;
   let goAwayTimer = null;
@@ -869,7 +884,7 @@ export function createGeminiSession({
         fireHangup();
       }, hangupPlaybackMaxMs);
     }
-    // 'Ending call now.' can make Gemini speak again, often 2.5–3.5s later. A mark before that
+    // The tool reply must not be a line the model reads out. A mark before that
     // turnComplete covers an empty queue, Twilio echoes it at once, and the goodbye is cut.
     if (source === 'end_call') {
       hangupDeferMark = true;
@@ -1041,6 +1056,8 @@ export function createGeminiSession({
                   voiceName: voice,
                 },
               },
+              // Output accent. Live API SpeechConfig.languageCode (BCP-47).
+              languageCode: language,
             },
             ...buildThinkingConfig(model, thinkingBudget, thinkingLevel),
           },
@@ -1054,7 +1071,9 @@ export function createGeminiSession({
               startOfSpeechSensitivity: LIVE_ACTIVITY_DETECTION.startOfSpeechSensitivity,
             },
           },
-          inputAudioTranscription: {},
+          // languageCodes is a hint, not a hard lock. Empty means auto-detect, which
+          // transcribed English as Spanish and German on call 4234b3135d3a.
+          inputAudioTranscription: { languageCodes: [language] },
           outputAudioTranscription: {},
           contextWindowCompression: {
             slidingWindow: {},
@@ -1070,6 +1089,7 @@ export function createGeminiSession({
                   resumeTranscript,
                   phase: resuming ? live.phase() : '',
                   resuming,
+                  language,
                 }),
               },
             ],
@@ -1133,7 +1153,7 @@ export function createGeminiSession({
                   {
                     name: 'end_call',
                     description:
-                      'Hang up the phone call after saying goodbye and record a clear summary of the outcome and any quotes/details collected.',
+                      'Hang up after you have already said goodbye out loud. Say nothing after this call. Record a summary of the outcome. Do not announce that the call ended.',
                   parameters: {
                     type: 'OBJECT',
                     properties: {
@@ -1271,6 +1291,8 @@ export function createGeminiSession({
             const mulawB64 = geminiPcm24kToTwilioMulaw8k(part.inlineData.data);
             if (dropAiAudio) {
               // Bracket-only turn. Up to one chunk may already have played if audio beat the transcript.
+            } else if (hangupAudioClosed) {
+              // The goodbye turn is over. Do not play a later narration.
             } else if (mulawB64 && streamSid) {
               sendToTwilio({
                 event: 'media',
@@ -1302,6 +1324,11 @@ export function createGeminiSession({
           flushTurn();
           modelAudioThisTurn = false;
           dropAiAudio = false;
+          if (hangupCloseAudioAfterTurn || (hangupAwaitingGoodbye && spoken)) {
+            hangupAudioClosed = true;
+            hangupAwaitingGoodbye = false;
+            hangupCloseAudioAfterTurn = false;
+          }
           live.onTurnComplete({ spoken });
           drainLiveness();
           if (hangupDeferMark && !hangupPostToolAudio) armHangupGrace();
@@ -1379,11 +1406,11 @@ export function createGeminiSession({
               console.log(`[TOOL] end_call(reason="${reason}")`);
               callRecord.events.push({ time: new Date().toISOString(), type: 'end_call', reason, summary });
               notifyUpdate();
-              responses.push({
-                id: fn.id,
-                name: fn.name,
-                response: { result: 'Ending call now.' },
-              });
+              if (modelAudioThisTurn || lastBotAudioAtMs != null) hangupCloseAudioAfterTurn = true;
+              else hangupAwaitingGoodbye = true;
+              responses.push(
+                silentToolResult(fn, { result: 'Hangup noted. Do not speak again.' })
+              );
               scheduleHangup({ reason, summary, source: 'end_call' });
             } else {
               responses.push({

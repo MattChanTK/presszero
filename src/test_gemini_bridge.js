@@ -1421,19 +1421,17 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   const first = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
   assert.ok(first, 'Playback mark is sent after the post-tool turn goes quiet');
 
+  const mediaAtMark = twilioWs.sent.filter((m) => m.event === 'media').length;
   ws.receive(audioMsg);
-  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    twilioWs.sent.filter((m) => m.event === 'media').length,
+    mediaAtMark,
+    'audio after the goodbye turn is not sent'
+  );
   twilioWs.receive({ event: 'mark', streamSid: 'MZ_MARK', mark: { name: first.mark.name } });
   await new Promise((r) => setTimeout(r, 40));
-  assert.equal(hangups, 0, 'Stale playback mark must not hang up');
-
-  await new Promise((r) => setTimeout(r, 50));
-  const second = twilioWs.sent.filter((m) => m.event === 'mark').at(-1);
-  assert.notEqual(second.mark.name, first.mark.name);
-  twilioWs.receive({ event: 'mark', streamSid: 'MZ_MARK', mark: { name: second.mark.name } });
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(hangups, 1, 'Hang up after the latest playback mark and the pad');
-  assert.ok(callRecord.events.some((e) => e.type === 'hangup_playback_done' && e.mark === second.mark.name));
+  assert.equal(hangups, 1, 'The goodbye mark hangs up. Later narration does not replace it');
+  assert.ok(callRecord.events.some((e) => e.type === 'hangup_playback_done' && e.mark === first.mark.name));
 
   twilioWs.emit('close');
 }
@@ -1548,6 +1546,9 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
       functionCalls: [{ id: 'f', name: 'end_call', args: { reason: 'done', summary: 'All set' } }],
     },
   });
+  const endReply = ws.sent.find((m) => m.toolResponse).toolResponse.functionResponses[0];
+  assert.equal(endReply.scheduling, 'SILENT');
+  assert.match(endReply.response.result, /Do not speak/);
   // Tool turn closes with no audio. That must not arm a mark.
   ws.receive({ serverContent: { turnComplete: true } });
   await new Promise((r) => setTimeout(r, 120));
@@ -1652,17 +1653,20 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     if (audioAfterMs) {
       await new Promise((r) => setTimeout(r, audioAfterMs));
       assert.equal(twilioWs.sent.filter((m) => m.event === 'mark').length, 0, 'Grace must still be open');
+      const before = twilioWs.sent.filter((m) => m.event === 'media').length;
       ws.receive({
         serverContent: {
+          outputTranscription: { text: 'The call has been successfully terminated.' },
           modelTurn: {
             parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
           },
         },
       });
-      await new Promise((r) => setTimeout(r, 120));
-      assert.equal(hangups, 0, 'Audio inside the grace must not hang up before its turnComplete');
-      assert.equal(callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
-      ws.receive({ serverContent: { turnComplete: true } });
+      assert.equal(
+        twilioWs.sent.filter((m) => m.event === 'media').length,
+        before,
+        'narration after the goodbye turn is not sent'
+      );
     }
 
     await new Promise((r) => setTimeout(r, 150));
@@ -1686,7 +1690,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.equal(noTurn.callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
 
   const late = await run({ turnCompleteAfter: true, audioAfterMs: 40 });
-  assert.equal(late.hangups, 1, 'Late goodbye still plays, then the mark');
+  assert.equal(late.hangups, 1, 'Narration after goodbye is dropped and the grace mark still hangs up');
   assert.equal(late.callRecord.events.some((e) => e.type === 'hangup_playback_cap'), false);
 }
 
@@ -1941,7 +1945,14 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.match(prompt, /oh sorry, go ahead/);
   assert.match(prompt, /do not repeat the cut-off sentence/i);
   assert.match(prompt, /did I lose you\?/);
+  assert.match(prompt, /speaks English/);
+  assert.match(prompt, /one continuous turn/);
+  assert.match(prompt, /mhm/);
+  assert.match(prompt, /Never say you asked or said something you did not/);
+  assert.match(prompt, /After `end_call`, say nothing/);
   assert.doesNotMatch(prompt, /keep hearing the other person while you talk/);
+  assert.equal(ws1.sent[0].setup.generationConfig.speechConfig.languageCode, 'en-US');
+  assert.deepEqual(ws1.sent[0].setup.inputAudioTranscription.languageCodes, ['en-US']);
   ws1.receive({ setupComplete: {} });
   ws1.receive({
     serverContent: {
@@ -1966,6 +1977,27 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     'a barge-in is not a mid-sentence wake'
   );
   twilioWs.emit('close');
+
+  const twilioEs = new MockWebSocket('wss://twilio.test/stream');
+  twilioEs.readyState = WebSocket.OPEN;
+  let geminiEs = null;
+  createGeminiSession({
+    callRecord: { callId: 'lang-es', goal: 'Hablar', transcript: [], events: [], errors: [] },
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    language: 'es-MX',
+    speakFirstDelayMs: 60000,
+    createWebSocket: () => {
+      geminiEs = new MockWebSocket('wss://gemini.test');
+      return geminiEs;
+    },
+  }).attachTwilio(twilioEs);
+  geminiEs.open();
+  assert.equal(geminiEs.sent[0].setup.generationConfig.speechConfig.languageCode, 'es-MX');
+  assert.deepEqual(geminiEs.sent[0].setup.inputAudioTranscription.languageCodes, ['es-MX']);
+  assert.match(geminiEs.sent[0].setup.systemInstruction.parts[0].text, /speaks es-MX/);
+  twilioEs.emit('close');
 }
 
 console.log('All Gemini bridge tests passed!');

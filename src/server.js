@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { attachGeminiBridge, createGeminiSession } from './gemini_bridge.js';
-import { DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_VOICE, DEFAULT_PORT } from './config.js';
+import { DEFAULT_GEMINI_LANGUAGE, DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_GEMINI_VOICE, DEFAULT_PORT } from './config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOGS_DIR = path.resolve(__dirname, '..', 'logs');
@@ -120,6 +120,7 @@ export function startBridgeServer({
   geminiApiKey,
   model = DEFAULT_GEMINI_LIVE_MODEL,
   voice = DEFAULT_GEMINI_VOICE,
+  language = DEFAULT_GEMINI_LANGUAGE,
   twilioClient,
   callsMap = new Map(),
   onCallDone,
@@ -200,6 +201,7 @@ export function startBridgeServer({
     apiKey: geminiApiKey,
     model: callRecord.model || model,
     voice: callRecord.voice || voice,
+    language: callRecord.language || language,
     onHangupRequested: async (callSid) => {
       if (twilioClient && callSid) {
         try {

@@ -2,6 +2,12 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 Check in after a greeting, pin English, stop the hangup narration
+- Call `4234b3135d3a` (4.5 min, 0 errors, 0 reconnects, `goAway` not reached) sat quiet for 2.5 min after the greeting at 09:20:52. The phase stayed `ivr`, and check-ins were human-only, so they never fired. Four IVR probes were answered and the model just waited. A spoken turn now arms a check-in in every phase except `hold`.
+- The caller's English was transcribed as Spanish and German (`Hallo`, `pagar mis cuentas`, `K-Pop`, `No lo pillo`). That bad text made the model misunderstand him and say "oh sorry, go ahead" at noise. Setup now sets `speechConfig.languageCode` and `inputAudioTranscription.languageCodes` to `en-US` (`--language`, `GEMINI_LANGUAGE`, `DEFAULT_GEMINI_LANGUAGE`). `languageCodes` is a hint: Google says `gemini-3.8-live` does not hard-lock recognition, and one reply says native-audio models ignore `speechConfig.languageCode`. The prompt also says the caller speaks English unless the goal or context says otherwise.
+- Long content is one turn. Backchannels (`mhm`, `yeah`, `ok`) mean keep going. The model must not pause to check they are following, and must not claim it asked something it did not.
+- After `end_call` the model said "The call has been successfully terminated." The tool reply is now silent ("Do not speak again."). If goodbye audio was already sent, or the one post-tool goodbye turn has finished, later model audio is not forwarded.
+
 ## 2026-12-02 Barge-in stays, echo is harder to trigger, goAway closes first
 - Call `fe24dbe15245` on the `NO_INTERRUPTION` build: Matthew said "orange banana apple" over the bot. The model never heard it, kept talking, and never yielded. The prompt cannot fix a model that is not receiving the audio. `activityHandling` is `START_OF_ACTIVITY_INTERRUPTS` again. `serverContent.interrupted` sends Twilio `clear`. Caller media alone does not.
 - Start-of-speech is `START_SENSITIVITY_LOW` and `prefixPaddingMs` 400 (was high / 200). The Live API says a lower prefix is more sensitive and raises false positives. 400ms is longer than the junk one-word echoes (`Aí`, `pick`) and still inside a real phrase. End of speech stays `END_SENSITIVITY_HIGH` and 450ms. Constants are `LIVE_ACTIVITY_DETECTION`. After an interrupt the prompt says not to repeat the cut-off sentence, and to say "oh sorry, go ahead" only if that ack is needed.

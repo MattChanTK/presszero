@@ -54,7 +54,7 @@ That signal clears the Gemini-owes timer, succeeds an in-flight probe, and start
 | Who owes | When | If they stay silent | Phase |
 |---|---|---|---|
 | Gemini | Caller finished a turn and there has been no model activity | Hidden probe | `ivr` or `human`. Off in `hold` |
-| The other party | Model finished a spoken turn | a short varied check-in | `human` only |
+| The other party | Model finished a spoken turn | a short varied check-in | any phase except `hold` |
 | Nobody | Hold, or a turn is in progress | Nothing | `hold`, or mid-turn |
 
 The timers are exclusive. Caller speech clears Gemini-owes until they finish.
@@ -77,7 +77,7 @@ A check-in nudge that gets no model activity within `probeAckMs` is the same kin
 
 ### 4.4 Spoken check-in
 
-Only in `human`, after audio was sent to Twilio and then `turnComplete`. A bare `set_phase` or `ack` does not arm it.
+After audio was sent to Twilio and then `turnComplete`, in any phase except `hold`. Call `4234b3135d3a` greeted at 09:20:52 while the phase stayed `ivr`, so a human-only check-in never fired and the line sat quiet for 2.5 minutes. A bare `set_phase` or `ack` does not arm it. `hold` stays quiet.
 
 After `theirSilenceMs` (12000) with no caller speech, the bridge sends a hidden note. It says the other person has been quiet for about that many seconds, and tells the model to check in in its own short words, never repeating a prior check-in. Examples in the note: "you still with me?", "hello?", "did I lose you?". The note is not a line to read aloud. A spoken check-in, including one the model starts on its own, counts as a try and restarts the timer. After `stillThereMaxTries` (2), the bridge tells the model to say a brief goodbye and call `end_call`. That is a normal hangup, not `gemini_unrecoverable`. Both knobs live in `LIVENESS_DEFAULTS`. The note's seconds are `theirSilenceMs`, so a caller override stays in one place.
 
@@ -87,7 +87,7 @@ After `theirSilenceMs` (12000) with no caller speech, the bridge sends a hidden 
 
 | Phase | Gemini-owes probe | They-owe check-in |
 |---|---|---|
-| `ivr` | On | Off |
+| `ivr` | On | On, after a spoken model turn |
 | `hold` | Off | Off |
 | `human` | On | On, after a spoken model turn |
 

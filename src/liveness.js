@@ -331,7 +331,9 @@ export function createLiveness(opts = {}) {
       // A turnComplete racing a reconnect must not wipe the failure just counted.
       if (status !== 'recovering' && status !== 'failed') clearFailures();
       if (status === 'ending' || status === 'failed' || status === 'recovering') return;
-      if (!(spoken && phase === 'human')) return;
+      // Any phase except hold. A greeting while the phase is still ivr is still
+      // the bot waiting on a reply. Hold must stay quiet.
+      if (!(spoken && phase !== 'hold')) return;
       if (armedTheyOwe || status === 'check_in') {
         stillThereTries += 1;
         armedTheyOwe = true;
@@ -382,7 +384,7 @@ export function createLiveness(opts = {}) {
         status = 'gemini_owes';
         return;
       }
-      if (armedTheyOwe && phase === 'human') {
+      if (armedTheyOwe && phase !== 'hold') {
         theyOweSince = now();
         status = 'they_owe';
         return;
@@ -471,7 +473,7 @@ export function createLiveness(opts = {}) {
         }
       }
 
-      if (status === 'they_owe' && phase === 'human' && canNudge() && theyOweSince != null) {
+      if (status === 'they_owe' && phase !== 'hold' && canNudge() && theyOweSince != null) {
         if (at - theyOweSince >= cfg.theirSilenceMs) {
           if (stillThereTries >= cfg.stillThereMaxTries) {
             status = 'ending';

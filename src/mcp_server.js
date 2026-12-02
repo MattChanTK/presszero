@@ -54,6 +54,10 @@ const TOOLS = [
           type: 'string',
           description: 'Gemini Live voice override (e.g. "Charon", "Kore", "Aoede"). Defaults to .env GEMINI_VOICE.',
         },
+        language: {
+          type: 'string',
+          description: 'BCP-47 language the other person speaks (default en-US). Passed as --language.',
+        },
         max_minutes: {
           type: 'number',
           description: 'Safety hangup timeout in minutes (default: 30).',
@@ -118,6 +122,7 @@ function buildCliArgsAndEnv(args) {
   if (args.context_file) cliArgs.push('--context-file', String(args.context_file));
   if (args.caller_name) cliArgs.push('--caller-name', String(args.caller_name));
   if (args.voice) cliArgs.push('--voice', String(args.voice));
+  if (args.language) cliArgs.push('--language', String(args.language));
   if (args.max_minutes) cliArgs.push('--max-minutes', String(args.max_minutes));
   if (args.dry_run) cliArgs.push('--dry-run');
 

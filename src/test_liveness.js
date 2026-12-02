@@ -224,9 +224,8 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   assert.equal(again.actions.some((a) => a.kind === 'phase_check'), true, 'a new speech turn can check again');
 }
 
-// 9. They-owe only in human, only after a spoken model turn. Two varied check-ins, then end_call.
+// 9. A spoken greeting checks in even in ivr. Hold does not. Human: two check-ins, then end.
 {
-  const { live, jump } = harness();
   const note = checkInNote(LIVENESS_DEFAULTS.theirSilenceMs);
   assert.equal(note, CHECK_IN_TEXT);
   assert.match(note, /quiet for about 12 seconds/);
@@ -234,10 +233,23 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   assert.match(note, /you still with me\?/);
   assert.match(note, /did I lose you\?/);
   assert.doesNotMatch(note, /are you still there/i);
-  live.onTurnComplete({ spoken: true });
-  let step = jump(12000);
-  assert.equal(step.actions.length, 0, 'ivr does not check in');
 
+  const greeted = harness();
+  greeted.live.onTurnComplete({ spoken: true });
+  let step = greeted.jump(8000);
+  assert.equal(step.actions.length, 0, '8s is not long enough to check in');
+  step = greeted.jump(4000);
+  assert.equal(step.actions[0].type, 'check_in', 'a greeting in ivr still checks in');
+  assert.equal(step.actions[0].text, note);
+
+  const held = harness();
+  held.live.requestPhase('hold', 'model');
+  held.live.takeEvents();
+  held.live.onTurnComplete({ spoken: true });
+  step = held.jump(12000);
+  assert.equal(step.actions.filter((a) => a.type === 'check_in').length, 0, 'hold does not check in');
+
+  const { live, jump } = harness();
   live.requestPhase('human', 'model');
   live.takeEvents();
   live.onModelActivity({ via: 'tool', tool: 'set_phase' });
