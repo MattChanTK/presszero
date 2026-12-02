@@ -393,6 +393,19 @@ export function createGeminiSession({
     }
   };
 
+  // Twilio stays up across cleanup(). Call this before cleanup when Gemini cannot be brought back.
+  const hangupNow = (reason) => {
+    if (closed) return;
+    if (!callRecord.endReason) callRecord.endReason = reason;
+    callRecord.events.push({
+      time: new Date().toISOString(),
+      type: 'bridge_hangup',
+      reason,
+    });
+    console.warn(`[CALL ${callRecord.callId}] Hanging up Twilio (${reason})`);
+    if (callSid && onHangupRequested) onHangupRequested(callSid);
+  };
+
   const cleanup = () => {
     if (closed) return;
     closed = true;
@@ -798,6 +811,10 @@ export function createGeminiSession({
       }
       // A buffered farewell already scheduled hangup. cleanup() would clear that timer.
       if (hangupPending && twilioWs && twilioWs.readyState === WebSocket.OPEN) return;
+      // hangupPending with no timer means hangup was already requested.
+      if (!hangupPending && twilioWs && twilioWs.readyState === WebSocket.OPEN) {
+        hangupNow('gemini_unrecoverable');
+      }
       cleanup();
     });
   }
@@ -847,6 +864,7 @@ export function createGeminiSession({
         totalReconnects++;
         connectGemini({ mode: 'fresh' });
       } else {
+        if (twilioWs && twilioWs.readyState === WebSocket.OPEN) hangupNow('gemini_unrecoverable');
         cleanup();
       }
     }, checkPeriodMs);

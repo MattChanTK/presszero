@@ -823,4 +823,128 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   twilioWs.emit('close');
 }
 
+// 14. Nine 1011 drops exhaust reconnects and hang up Twilio once
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+
+  const sockets = [];
+  let hangups = 0;
+  let finished = 0;
+  const callRecord = {
+    callId: 'unrec1011',
+    callSid: 'CA_UNREC',
+    goal: 'Stay on the line',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 5000,
+    deafWatchdogMs: 0,
+    onHangupRequested: () => {
+      hangups++;
+    },
+    onFinished: () => {
+      finished++;
+    },
+    createWebSocket: (url) => {
+      const ws = new MockWebSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_UNREC', callSid: 'CA_UNREC' } });
+
+  for (let i = 0; i < 9; i++) {
+    const ws = sockets[i];
+    ws.open();
+    ws.close(1011, Buffer.from('unavailable'));
+    if (i < 8) assert.equal(hangups, 0, `Hangup too early on close ${i + 1}`);
+  }
+
+  assert.equal(sockets.length, 9);
+  assert.equal(hangups, 1);
+  assert.equal(finished, 1);
+  assert.equal(callRecord.endReason, 'gemini_unrecoverable');
+  const bridgeHangups = callRecord.events.filter((e) => e.type === 'bridge_hangup');
+  assert.equal(bridgeHangups.length, 1);
+  assert.equal(bridgeHangups[0].reason, 'gemini_unrecoverable');
+  const lastClose = callRecord.events.filter((e) => e.type === 'gemini_ws_close').at(-1);
+  assert.equal(lastClose.recovery, 'none');
+  assert.equal(lastClose.code, 1011);
+}
+
+// 15. Deaf watchdog hangs up Twilio once reconnects are exhausted
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+
+  const sockets = [];
+  let hangups = 0;
+  let finished = 0;
+  const callRecord = {
+    callId: 'unrec-deaf',
+    callSid: 'CA_UNREC_DEAF',
+    goal: 'Stay on the line',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: 'gemini-live-test',
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    deafWatchdogMs: 40,
+    speechRmsThreshold: 350,
+    onHangupRequested: () => {
+      hangups++;
+    },
+    onFinished: () => {
+      finished++;
+    },
+    createWebSocket: (url) => {
+      const ws = new MockWebSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_UNREC_DEAF', callSid: 'CA_UNREC_DEAF' } });
+  const loudB64 = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+
+  for (let i = 0; i < 9; i++) {
+    const ws = sockets[i];
+    ws.open();
+    ws.receive({ setupComplete: {} });
+    await new Promise((r) => setTimeout(r, 15));
+    twilioWs.receive({ event: 'media', media: { payload: loudB64 } });
+    await new Promise((r) => setTimeout(r, 120));
+    if (i < 8) {
+      assert.equal(sockets.length, i + 2, `Expected a fresh socket after deaf watchdog ${i + 1}`);
+      assert.equal(hangups, 0);
+    }
+  }
+
+  assert.equal(sockets.length, 9);
+  assert.equal(hangups, 1);
+  assert.equal(finished, 1);
+  assert.equal(callRecord.endReason, 'gemini_unrecoverable');
+  assert.equal(callRecord.events.filter((e) => e.type === 'bridge_hangup').length, 1);
+  assert.equal(callRecord.events.filter((e) => e.type === 'gemini_deaf_watchdog').length, 9);
+}
+
 console.log('All Gemini bridge tests passed!');
