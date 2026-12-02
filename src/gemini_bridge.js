@@ -107,7 +107,8 @@ export function buildSystemPrompt({
     '- If you reach an automated phone tree (IVR), listen for the right option and call the `send_dtmf` tool with the exact digits (or speak clearly if it asks for voice input).',
     '- When you are put on hold or in a queue, call `set_phase` with `hold`, then say nothing at all. Never write or say bracketed text such as [On hold].',
     '- Call `set_phase` with `human` the moment a live person speaks to you. Call it with `ivr` when an automated menu returns.',
-    '- If a live person goes quiet after you have asked them something, you may say a short "hello, are you still there?". If the bridge asks you to check in, say that and nothing else. If it asks you to end the call, say a brief goodbye and call `end_call`.',
+    '- You keep hearing the other person while you talk. If they truly talk over you with real words, finish your current phrase briefly, or say a short natural "oh, go ahead" and stop, then answer what they said. Ignore backchannels ("yeah", "mm-hm", "ok") and noise. Do not stop for those.',
+    '- If a live person goes quiet, check in naturally in your own short words. Never repeat a check-in you already said. Vary it ("you still with me?", "hello?", "did I lose you?"). If the bridge asks you to check in, follow that note and say only the check-in. If it asks you to end the call, say a brief goodbye and call `end_call`.',
     '- Whenever a human representative introduces themselves or you are transferred to a new person, call `set_speaker_name` with their name (e.g. "David", "Nate (Umbrella)") so the transcript labels speakers clearly.',
     '- When a human answers, briefly state who you are calling for and your exact question.',
     '- ONLY share personal details that the rep explicitly asks for. Never volunteer extra info.',
@@ -717,6 +718,8 @@ export function createGeminiSession({
     hangupMarkWaiting = null;
   };
 
+  // Playback clear is for send_dtmf and a bracket-only turn. Caller speech and
+  // serverContent.interrupted do not clear: activityHandling is NO_INTERRUPTION.
   const sendTwilioClear = () => {
     if (!streamSid) return;
     invalidatePlaybackMarks();
@@ -919,6 +922,9 @@ export function createGeminiSession({
             ...buildThinkingConfig(model, thinkingBudget, thinkingLevel),
           },
           realtimeInputConfig: {
+            // Live API ActivityHandling. Caller activity must not cut model audio.
+            // Automatic detection stays on so a caller turn still ends.
+            activityHandling: 'NO_INTERRUPTION',
             automaticActivityDetection: {
               disabled: false,
               prefixPaddingMs: 200,
@@ -1123,15 +1129,6 @@ export function createGeminiSession({
           sawAnyTurnActivity = true;
           cancelSpeakFirst();
         }
-        if (sc.interrupted) {
-          cancelHangup('interrupted');
-          modelAudioThisTurn = false;
-          // User/rep interrupted the AI — immediately clear Twilio's outbound audio queue.
-          // Cancel first so a mark Twilio echoes for the cleared buffer cannot hang up.
-          sendTwilioClear();
-          flushTurn();
-        }
-
         if (sc.inputTranscription?.text) {
           stats.inputTranscriptionCount++;
           stats.lastInputTranscriptionAt = stats.lastServerContentAt;

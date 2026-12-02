@@ -26,7 +26,7 @@ const TOOLS = [
   {
     name: 'place_phone_call',
     description:
-      'Place a real outbound AI phone call using Twilio Media Streams + Gemini Live API (with automatic IVR DTMF navigation, hold patience, barge-in, and saved transcripts). SAFETY: Always show the user the exact `to` number, `goal`, and context facts and obtain explicit approval before calling with dry_run=false. Never include SSNs, full card/bank numbers, or passwords.',
+      'Place a real outbound AI phone call using Twilio Media Streams + Gemini Live API (with automatic IVR DTMF navigation, hold patience, and saved transcripts). SAFETY: Always show the user the exact `to` number, `goal`, and context facts and obtain explicit approval before calling with dry_run=false. Never include SSNs, full card/bank numbers, or passwords.',
     inputSchema: {
       type: 'object',
       properties: {

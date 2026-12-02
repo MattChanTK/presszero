@@ -2,6 +2,11 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 No barge-in cut-off, natural check-ins
+- Call `dcad8f81c437` on `gemini-3.8-live` had 0 errors, 0 reconnects, and good liveness, but the bot stopped mid-sentence. Caller transcripts were junk one-word bits (`Aí`, `pick`, `Oi`, `baila`): noise and echo. Default Live `ActivityHandling` is `START_OF_ACTIVITY_INTERRUPTS`, and the bridge sent Twilio `clear` on `interrupted`, so queued bot audio was dropped.
+- Setup now sets `realtimeInputConfig.activityHandling` to `NO_INTERRUPTION`. `automaticActivityDetection` stays on, so caller turns still end. Caller media and `interrupted` do not send Twilio `clear`. `clear` stays for `send_dtmf` and bracket-only turns. Hangup still waits for the goodbye to play. The prompt says the model keeps hearing the caller while it talks: real talk-over gets a short finish or "oh, go ahead", then an answer; backchannels and noise do not stop it. Reply-owed probes and the mid-sentence wake do not need `interrupted`.
+- Check-in silence is 12s (`theirSilenceMs`), still max 2, then a polite `end_call`. The bridge sends a hidden note telling the model to use its own short words and not repeat a prior check-in ("you still with me?", "hello?", "did I lose you?"). The fixed "Hello, are you still there?" line is gone. Both knobs stay in `LIVENESS_DEFAULTS`.
+
 ## 2026-12-02 Probe liveness replaces the deaf watchdog
 - Air Canada call `c4876334e6b6` died on hold. The deaf watchdog fired 9 times in 4 minutes while the socket was open and Gemini was correctly quiet. After 8 reconnects `MAX_TOTAL_RECONNECTS` hung up (`gemini_unrecoverable`). Each fresh session was forced to speak, so the bot said `[On hold]` seven times and apologised once.
 - One model-activity signal (audio forwarded to Twilio, output transcript, any tool including `ack` / `send_dtmf` / `set_phase`, or a server turn signal) clears a single reply-owed timer. A hidden `ack` probe runs only after the caller finishes a turn. No answer closes the socket and opens a fresh one. `hold` turns probes and check-ins off. A finished speech turn in hold gets one hidden phase check. In `human`, two spoken "are you still there?" nudges, then a polite `end_call`.

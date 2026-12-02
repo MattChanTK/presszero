@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   CHECK_IN_TEXT,
+  checkInNote,
   createLiveness,
   END_POLITELY_TEXT,
   isBracketOnlyText,
@@ -18,7 +19,7 @@ function harness(overrides = {}) {
     probeMinGapMs: 20000,
     callerEndQuietMs: 800,
     modelBusyWindowMs: 2000,
-    theirSilenceMs: 8000,
+    theirSilenceMs: 12000,
     stillThereMaxTries: 2,
     holdSpeechGraceMs: 12000,
     holdCheckMinGapMs: 60000,
@@ -64,6 +65,7 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
     { via: 'tool', tool: 'ack' },
     { via: 'audio' },
     { via: 'transcript' },
+    { via: 'turn' },
     { via: 'tool', tool: 'send_dtmf' },
     { via: 'tool', tool: 'set_phase' },
   ]) {
@@ -222,33 +224,43 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   assert.equal(again.actions.some((a) => a.kind === 'phase_check'), true, 'a new speech turn can check again');
 }
 
-// 9. They-owe only in human, only after a spoken model turn. Two check-ins, then end_call.
+// 9. They-owe only in human, only after a spoken model turn. Two varied check-ins, then end_call.
 {
   const { live, jump } = harness();
+  const note = checkInNote(LIVENESS_DEFAULTS.theirSilenceMs);
+  assert.equal(note, CHECK_IN_TEXT);
+  assert.match(note, /quiet for about 12 seconds/);
+  assert.match(note, /your own short words/);
+  assert.match(note, /you still with me\?/);
+  assert.match(note, /did I lose you\?/);
+  assert.doesNotMatch(note, /are you still there/i);
   live.onTurnComplete({ spoken: true });
-  let step = jump(8000);
+  let step = jump(12000);
   assert.equal(step.actions.length, 0, 'ivr does not check in');
 
   live.requestPhase('human', 'model');
   live.takeEvents();
   live.onModelActivity({ via: 'tool', tool: 'set_phase' });
   live.onTurnComplete({ spoken: false });
-  step = jump(8000);
+  step = jump(12000);
   assert.equal(step.actions.length, 0, 'a bare set_phase does not arm they-owe');
 
   live.onTurnComplete({ spoken: true });
-  step = jump(7999);
+  step = jump(8000);
+  assert.equal(step.actions.length, 0, '8s is not long enough to check in');
+  step = jump(3999);
   assert.equal(step.actions.length, 0);
   step = jump(1);
   assert.equal(step.actions[0].type, 'check_in');
   assert.equal(step.actions[0].try, 1);
-  assert.equal(step.actions[0].text, CHECK_IN_TEXT);
+  assert.equal(step.actions[0].text, note);
   live.onTurnComplete({ spoken: true });
-  step = jump(8000);
+  step = jump(12000);
   assert.equal(step.actions[0].type, 'check_in');
   assert.equal(step.actions[0].try, 2);
+  assert.equal(step.actions[0].text, note);
   live.onTurnComplete({ spoken: true });
-  step = jump(8000);
+  step = jump(12000);
   assert.equal(step.actions[0].type, 'end_politely');
   assert.equal(step.actions[0].text, END_POLITELY_TEXT);
   assert.equal(step.events.some((e) => e.type === 'check_in_exhausted'), true);
@@ -281,6 +293,7 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
 }
 
 assert.equal(LIVENESS_DEFAULTS.probeAfterMs, 5000);
+assert.equal(LIVENESS_DEFAULTS.theirSilenceMs, 12000);
 assert.equal(LIVENESS_DEFAULTS.stillThereMaxTries, 2);
 assert.equal(LIVENESS_DEFAULTS.pendingAudioMaxMs, 60000);
 assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);

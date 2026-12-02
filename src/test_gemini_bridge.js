@@ -124,7 +124,9 @@ for (const sample of [
   geminiWs.open();
 
   assert.equal(geminiWs.sent.length, 1, 'Expected setup message on open');
-  const vad = geminiWs.sent[0].setup?.realtimeInputConfig?.automaticActivityDetection;
+  const realtime = geminiWs.sent[0].setup?.realtimeInputConfig;
+  assert.equal(realtime?.activityHandling, 'NO_INTERRUPTION');
+  const vad = realtime?.automaticActivityDetection;
   assert.deepEqual(vad, {
     disabled: false,
     prefixPaddingMs: 200,
@@ -1791,6 +1793,69 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.ok(sockets2.length >= 2, 'ignored output still probe-timeouts into a fresh socket');
   assert.ok(dropped.events.some((e) => e.type === 'probe_timeout'));
   twilio2.emit('close');
+}
+
+// 24. Caller speech and interrupted do not clear Twilio playback. Mid-sentence wake needs no interrupted.
+{
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const callRecord = {
+    callId: 'nocut',
+    callSid: 'CA_NOCUT',
+    goal: 'Keep talking',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_NOCUT', callSid: 'CA_NOCUT' } });
+  const ws1 = sockets[0];
+  ws1.open();
+  const prompt = ws1.sent[0].setup.systemInstruction.parts[0].text;
+  assert.match(prompt, /keep hearing the other person while you talk/);
+  assert.match(prompt, /oh, go ahead/);
+  assert.doesNotMatch(prompt, /are you still there/i);
+  assert.equal(ws1.sent[0].setup.realtimeInputConfig.activityHandling, 'NO_INTERRUPTION');
+  assert.equal(ws1.sent[0].setup.realtimeInputConfig.automaticActivityDetection.disabled, false);
+  ws1.receive({ setupComplete: {} });
+  ws1.receive({
+    serverContent: {
+      modelTurn: {
+        parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+      },
+    },
+  });
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'media').length, 1);
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  for (let i = 0; i < 5; i++) twilioWs.receive({ event: 'media', media: { payload: loud } });
+  ws1.receive({ serverContent: { inputTranscription: { text: 'pick' } } });
+  ws1.receive({ serverContent: { interrupted: true } });
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'caller speech must not clear bot audio');
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'media').length, 1, 'queued bot audio stays');
+  ws1.close(1011, Buffer.from('unavailable'));
+  const ws2 = sockets[1];
+  ws2.open();
+  ws2.receive({ setupComplete: {} });
+  const wake = ws2.sent.find((m) => m.clientContent);
+  assert.ok(wake, 'audio already played, no turnComplete, still a mid-sentence wake');
+  assert.match(wake.clientContent.turns[0].parts[0].text, /cut off mid-sentence/);
+  twilioWs.emit('close');
 }
 
 console.log('All Gemini bridge tests passed!');

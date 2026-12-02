@@ -4,7 +4,7 @@
  *
  * One signal, onModelActivity, clears a reply the model owes. Silence on hold
  * is not a freeze. A hidden ack probe is. In human, a finished spoken turn
- * arms "are you still there?" and then a polite end_call.
+ * arms a natural check-in, then a polite end_call.
  */
 
 export const LIVENESS_DEFAULTS = {
@@ -13,7 +13,7 @@ export const LIVENESS_DEFAULTS = {
   probeMinGapMs: 20000,
   callerEndQuietMs: 800,
   modelBusyWindowMs: 2000,
-  theirSilenceMs: 8000,
+  theirSilenceMs: 12000,
   stillThereMaxTries: 2,
   holdSpeechGraceMs: 12000,
   holdCheckMinGapMs: 60000,
@@ -34,8 +34,18 @@ export const PROBE_REPLY_TEXT =
 export const PROBE_PHASE_TEXT =
   'System check, not from the caller. Is a live person speaking to you, or is it a recording? Call `set_phase` with `human` or `hold`. Do not speak.';
 
-export const CHECK_IN_TEXT =
-  'The other party has been silent. Say a short "hello, are you still there?" out loud, and nothing else.';
+/** Hidden note. The model picks the words. Seconds come from theirSilenceMs. */
+export function checkInNote(silenceMs = LIVENESS_DEFAULTS.theirSilenceMs) {
+  const seconds = Math.max(1, Math.round(Number(silenceMs) / 1000));
+  return (
+    `Hidden note, not words to read aloud. The other person has been quiet for about ${seconds} seconds. ` +
+    'Check in naturally in your own short words. Never repeat a check-in you already said. ' +
+    'Vary it, for example "you still with me?", "hello?", or "did I lose you?". ' +
+    'Say only that check-in.'
+  );
+}
+
+export const CHECK_IN_TEXT = checkInNote();
 
 export const END_POLITELY_TEXT =
   'The other party is still silent after you checked in. Say a brief polite goodbye and call `end_call`.';
@@ -473,7 +483,7 @@ export function createLiveness(opts = {}) {
             checkInSentAt = at;
             counters.checkInsSent += 1;
             pushEvent({ type: 'check_in_sent', try: tryN, phase });
-            pushAction({ type: 'check_in', try: tryN, text: CHECK_IN_TEXT, phase });
+            pushAction({ type: 'check_in', try: tryN, text: checkInNote(cfg.theirSilenceMs), phase });
           }
         }
       }
