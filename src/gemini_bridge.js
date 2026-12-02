@@ -184,6 +184,7 @@ export function createGeminiSession({
   callerTurnOpenMs,
   backoffMs,
   jitter,
+  faultInjection = null,
   goodbyeHangupDelayMs = HANGUP_PLAYBACK_PAD_MS,
   hangupAudioIdleMs = HANGUP_AUDIO_IDLE_MS,
   hangupPlaybackMaxMs = HANGUP_PLAYBACK_MAX_MS,
@@ -224,6 +225,8 @@ export function createGeminiSession({
   let reconnectTimer = null;
   let pendingMidSentence = false;
   let dropAiAudio = false;
+  let faultDropAt = null;
+  let faultSocket = null;
 
   // 100ms audio batching (5 x 20ms Twilio frames). Caller audio during a gap is kept up to pendingAudioMaxMs.
   const BATCH_FRAMES = 5;
@@ -1039,6 +1042,15 @@ export function createGeminiSession({
 
       if (msg.setupComplete) {
         clearConnectTimer();
+        if (
+          mode === 'initial' &&
+          faultInjection &&
+          Number.isFinite(faultInjection.dropGeminiOutputAfterMs) &&
+          faultSocket == null
+        ) {
+          faultSocket = ws;
+          faultDropAt = Date.now() + faultInjection.dropGeminiOutputAfterMs;
+        }
         if (replaceOnReady && ws === pendingGeminiWs) {
           const oldWs = geminiWs;
           geminiWs = ws;
@@ -1097,6 +1109,8 @@ export function createGeminiSession({
         }
         return;
       }
+
+      if (ws === faultSocket && faultDropAt != null && Date.now() >= faultDropAt) return;
 
       if (msg.voiceActivity) live.onModelActivity({ via: 'turn' });
 

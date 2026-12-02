@@ -333,4 +333,84 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   }
 }
 
+// Air Canada c4876334e6b6. Nine deaf-watchdog fires were hold audio with a live socket.
+// Times are ms after connectedAt 2026-12-02T05:07:52.086Z. No phone numbers.
+{
+  const connected = Date.parse('2026-12-02T05:07:52.086Z');
+  const at = (iso) => Date.parse(iso) - connected;
+  const holdAt = at('2026-12-02T05:09:39.496Z');
+  const speechAt = at('2026-12-02T05:10:16.383Z');
+  const endAt = at('2026-12-02T05:11:52.625Z');
+  const modelBeats = [
+    { t: at('2026-12-02T05:07:58.967Z'), activity: { via: 'tool', tool: 'send_dtmf' } },
+    { t: at('2026-12-02T05:08:10.856Z'), activity: { via: 'audio' } },
+    { t: at('2026-12-02T05:08:12.621Z'), activity: { via: 'transcript' } },
+  ];
+
+  const replay = ({ withholdPhase }) => {
+    let t = 0;
+    const seen = new Set();
+    let phaseSet = false;
+    let speechNoted = false;
+    const actions = [];
+    const live = createLiveness({
+      now: () => t,
+      jitter: () => 0,
+    });
+    live.setRuntime({ geminiReady: true });
+    while (t <= endAt) {
+      const sinceHold = t - holdAt;
+      const quiet = sinceHold >= 0 && sinceHold % 18000 >= 10000;
+      if (!quiet) live.onCallerEnergy(2000);
+      for (const beat of modelBeats) {
+        if (!seen.has(beat.t) && beat.t >= t && beat.t < t + 100) {
+          seen.add(beat.t);
+          live.onModelActivity(beat.activity);
+        }
+      }
+      if (!withholdPhase && !phaseSet && t >= holdAt) {
+        live.onModelActivity({ via: 'tool', tool: 'set_phase' });
+        live.requestPhase('hold', 'model');
+        phaseSet = true;
+      }
+      if (!speechNoted && t >= speechAt) {
+        live.onCallerKind('speech');
+        speechNoted = true;
+      }
+      live.tick();
+      const stepActions = live.takeActions();
+      live.takeEvents();
+      for (const action of stepActions) {
+        actions.push({ t, ...action });
+        if (action.type === 'probe' && action.kind === 'phase_check') {
+          live.onModelActivity({ via: 'tool', tool: 'set_phase' });
+          live.requestPhase('hold', 'check');
+        } else if (action.type === 'probe') {
+          live.onModelActivity({ via: 'tool', tool: 'ack' });
+        }
+      }
+      t += 100;
+    }
+    return { actions, stats: live.stats() };
+  };
+
+  const held = replay({ withholdPhase: false });
+  const replyProbes = held.actions.filter((a) => a.kind === 'reply_owed');
+  const phaseChecks = held.actions.filter((a) => a.kind === 'phase_check');
+  assert.equal(replyProbes.length, 0, 'hold must not probe the Air Canada music gaps');
+  assert.ok(phaseChecks.length <= 1, 'at most one phase check for the speech announcement');
+  assert.equal(held.actions.filter((a) => a.type === 'check_in' || a.type === 'end_politely').length, 0);
+  assert.equal(held.actions.filter((a) => a.type === 'probe_timeout').length, 0);
+  assert.equal(held.stats.reconnects, 0);
+
+  const open = replay({ withholdPhase: true });
+  const owed = open.actions.filter((a) => a.kind === 'reply_owed');
+  assert.ok(owed.length >= 1, 'without set_phase, a long quiet gap still probes');
+  for (let i = 1; i < owed.length; i++) {
+    assert.ok(owed[i].t - owed[i - 1].t >= 20000, 'probes stay at least probeMinGapMs apart');
+  }
+  assert.equal(open.actions.filter((a) => a.type === 'probe_timeout').length, 0);
+  assert.equal(open.stats.reconnects, 0);
+}
+
 console.log('All liveness tests passed!');

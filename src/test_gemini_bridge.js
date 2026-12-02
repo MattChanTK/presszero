@@ -1706,4 +1706,91 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   twilioWs.emit('close');
 }
 
+// 23. Setup that never completes is a failure. Fault injection drops model output and the probe reconnects.
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const callRecord = {
+    callId: 'ctime',
+    callSid: 'CA_CT',
+    goal: 'Stay up',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    connectTimeoutMs: 40,
+    backoffMs: [0],
+    jitter: () => 0,
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+  const ws1 = sockets[0];
+  ws1.open();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(sockets.length >= 2, 'connect timeout opens another socket');
+  assert.ok(callRecord.events.some((e) => e.type === 'reconnect' && e.cause === 'connect_timeout'));
+  sockets.at(-1).open();
+  sockets.at(-1).receive({ setupComplete: {} });
+  twilioWs.emit('close');
+
+  const sockets2 = [];
+  const dropped = {
+    callId: 'fault1',
+    callSid: 'CA_FAULT',
+    goal: 'Stay up',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+  const twilio2 = new MockWebSocket('wss://twilio.test/stream');
+  twilio2.readyState = WebSocket.OPEN;
+  createGeminiSession({
+    callRecord: dropped,
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    probeAfterMs: 30,
+    probeAckMs: 30,
+    probeMinGapMs: 0,
+    callerEndQuietMs: 20,
+    modelBusyWindowMs: 5,
+    backoffMs: [0],
+    jitter: () => 0,
+    faultInjection: { dropGeminiOutputAfterMs: 20 },
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets2.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilio2);
+  twilio2.receive({ event: 'start', start: { streamSid: 'MZ_FAULT', callSid: 'CA_FAULT' } });
+  const stuck = sockets2[0];
+  stuck.open();
+  stuck.receive({ setupComplete: {} });
+  await new Promise((r) => setTimeout(r, 30));
+  stuck.receive({ toolCall: { functionCalls: [{ id: 'hidden', name: 'ack', args: {} }] } });
+  assert.equal(stuck.sent.filter((m) => m.toolResponse).length, 0, 'fault injection ignores model output');
+  const loudB64 = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  twilio2.receive({ event: 'media', media: { payload: loudB64 } });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(sockets2.length >= 2, 'ignored output still probe-timeouts into a fresh socket');
+  assert.ok(dropped.events.some((e) => e.type === 'probe_timeout'));
+  twilio2.emit('close');
+}
+
 console.log('All Gemini bridge tests passed!');

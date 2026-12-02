@@ -1,0 +1,24 @@
+stateDiagram-v2
+  direction TB
+  [*] --> ivr
+  ivr --> hold: model set_phase hold
+  ivr --> human: model set_phase human
+  hold --> human: model set_phase human
+  hold --> hold: phase check answered hold
+  hold --> human: phase check answered human
+  human --> ivr: model set_phase ivr, new menu
+  human --> hold: model set_phase hold, transferred or parked
+  note right of hold
+    Probe off. Check-in off.
+    Music gaps, song changes,
+    and silence do nothing.
+    Phase check only after a
+    finished speech turn.
+  end note
+  note right of human
+    Bridge re-arms Gemini-owes
+    and they-owe timers.
+    It does not tell the model
+    to speak, except a check-in
+    nudge if they stay silent.
+  end note

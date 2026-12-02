@@ -92,6 +92,7 @@ export function createLiveness(opts = {}) {
   let armedTheyOwe = false;
   let theyOweSince = null;
   let stillThereTries = 0;
+  let checkInSentAt = null;
   let failures = [];
   let consecutiveFailures = 0;
 
@@ -142,6 +143,7 @@ export function createLiveness(opts = {}) {
     armedTheyOwe = false;
     theyOweSince = null;
     stillThereTries = 0;
+    checkInSentAt = null;
     if (status === 'they_owe' || status === 'check_in') status = 'healthy';
   }
 
@@ -397,6 +399,20 @@ export function createLiveness(opts = {}) {
         finishCallerTurn();
       }
 
+      if (
+        status === 'check_in' &&
+        checkInSentAt != null &&
+        at - checkInSentAt >= cfg.probeAckMs &&
+        (lastModelActivityAt == null || lastModelActivityAt < checkInSentAt)
+      ) {
+        const waitedMs = at - checkInSentAt;
+        checkInSentAt = null;
+        const decision = recordFailure('probe_timeout');
+        pushEvent({ type: 'probe_timeout', waitedMs, phase, kind: 'check_in' });
+        pushAction({ type: 'probe_timeout', waitedMs, phase, kind: 'check_in', decision });
+        return;
+      }
+
       if (status === 'probing' && probing && at - probing.sentAt >= cfg.probeAckMs) {
         counters.probeTimeouts += 1;
         const waitedMs = at - probing.sentAt;
@@ -454,6 +470,7 @@ export function createLiveness(opts = {}) {
           } else {
             const tryN = stillThereTries + 1;
             status = 'check_in';
+            checkInSentAt = at;
             counters.checkInsSent += 1;
             pushEvent({ type: 'check_in_sent', try: tryN, phase });
             pushAction({ type: 'check_in', try: tryN, text: CHECK_IN_TEXT, phase });

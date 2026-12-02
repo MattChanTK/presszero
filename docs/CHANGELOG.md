@@ -2,6 +2,12 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 Probe liveness replaces the deaf watchdog
+- Air Canada call `c4876334e6b6` died on hold. The deaf watchdog fired 9 times in 4 minutes while the socket was open and Gemini was correctly quiet. After 8 reconnects `MAX_TOTAL_RECONNECTS` hung up (`gemini_unrecoverable`). Each fresh session was forced to speak, so the bot said `[On hold]` seven times and apologised once.
+- One model-activity signal (audio forwarded to Twilio, output transcript, any tool including `ack` / `send_dtmf` / `set_phase`, or a server turn signal) clears a single reply-owed timer. A hidden `ack` probe runs only after the caller finishes a turn. No answer closes the socket and opens a fresh one. `hold` turns probes and check-ins off. A finished speech turn in hold gets one hidden phase check. In `human`, two spoken "are you still there?" nudges, then a polite `end_call`.
+- Reconnects use a failure window (4 in 60s, backoff 0/0.5/1/2/4s). A finished model turn or an answered probe clears it. `goAway` is not a failure. Reconnect stays silent unless audio was already playing. Caller audio during the gap is replayed, up to 60s. Bracket-only lines are dropped. `RECONNECT_APOLOGY_MS` stays only as the post-tool hangup grace.
+- `src/spike_liveness.js` is the Mac-only check that the live model calls `ack` without speaking (`NON_BLOCKING` + `SILENT`). Not run here. Design: `docs/design/LIVENESS.md`. Commits `f474393`, `63dd98e`.
+
 ## 2026-12-02 Fix EPIPE in detached MCP calls
 - Updated `startCallDetached` in `src/mcp_server.js` to redirect detached `call.js` stdout/stderr to `logs/launcher-<timestamp>-<pid>.out` and poll that file instead of destroying `stdout`/`stderr` pipes (which previously caused `EPIPE` crashes on the child's next `console.log`).
 - Added `PRESSZERO_CALL_SCRIPT` override and a regression test in `src/test_mcp_server.js` verifying a detached call survives and keeps logging after the tool returns and the MCP server closes; updated `docs/code/mcp-server.md`.
