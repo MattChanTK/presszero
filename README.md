@@ -2,13 +2,13 @@
 
 > **Stop mashing `0`.** Named after the universal instinct of hitting zero to escape automated phone menus — PressZero is an open-source outbound AI phone caller and **MCP server** powered by the **Gemini Live API** and **Twilio Media Streams**.
 
-Give it a phone number, a goal, and an optional brief — it dials out, navigates automated IVR phone trees with in-band DTMF tones, waits silently on hold, talks naturally to human reps with real-time interruption (barge-in), and saves full speaker-labeled transcripts + structured summaries to `logs/`.
+Give it a phone number, a goal, and an optional brief — it dials out, navigates automated IVR phone trees with in-band DTMF tones, waits silently on hold, talks naturally to human reps, and saves full speaker-labeled transcripts + structured summaries to `logs/`.
 
 ## Features
 
 - **Native Speech-to-Speech (Gemini Live API):** Direct audio streaming (`8 kHz μ-law` ↔ `16/24 kHz PCM`) with no STT → LLM → TTS cascade latency.
 - **Automatic IVR Navigation:** Synthesizes clean in-band DTMF keypad tones (`0–9`, `*`, `#`, `w` pause) via the `send_dtmf` tool.
-- **Hold Patience & Barge-In:** The model marks hold with `set_phase`. Music and quiet gaps do not trigger a reconnect. Bracket text such as `[On hold]` is not spoken. Barge-in still clears outbound audio.
+- **Hold patience and barge-in:** The model marks hold with `set_phase`. Music and quiet gaps do not trigger a reconnect. Bracket text such as `[On hold]` is not spoken. A real talk-over still cuts the bot and clears queued audio. Start-of-speech is less sensitive (low sensitivity, 400ms prefix) so a short echo does not.
 - **Zero-Config Tunneling:** Automatically spins up a free Cloudflare Quick Tunnel (`cloudflared`) per call — or use your own `PUBLIC_URL`.
 - **Live Atomic Call Logs:** Flushes every completed turn and DTMF event atomically (`.tmp` + `rename`) to both Markdown (`logs/<timestamp>_<callId>.md`) and JSON (`logs/<timestamp>_<callId>.json`) in real time, collapsing consecutive hold-music noise into clean `*(Hold music)*` captions.
 - **Universal MCP Server:** Zero-dependency stdio MCP server (`src/mcp_server.js`) so Claude Code, Cursor, Antigravity, Windsurf, or any MCP client can start calls asynchronously (no timeout on long holds) and inspect live or completed transcripts as native tools.

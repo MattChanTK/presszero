@@ -4,5 +4,6 @@
  */
 export const DEFAULT_GEMINI_LIVE_MODEL = 'gemini-3.8-live';
 export const DEFAULT_GEMINI_VOICE = 'Charon';
+export const DEFAULT_GEMINI_LANGUAGE = 'en-US';
 export const DEFAULT_PORT = 8787;
 export const DEFAULT_MAX_MINUTES = 30;

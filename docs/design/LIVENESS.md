@@ -47,12 +47,14 @@ Function calls block until `toolResponse`. `ack` and `set_phase` are declared `N
 
 That signal clears the Gemini-owes timer, succeeds an in-flight probe, and starts `modelBusyWindowMs`. `model_activity` is logged only when this changes liveness state, not once per audio frame.
 
+`interrupted` is model activity, and it also clears Twilio playback. A reply-owed probe still clears without it: forwarded audio, the output transcript, any tool, `turnComplete`, `generationComplete`, `waitingForInput`, or top-level `voiceActivity`. A mid-sentence wake is `modelAudioThisTurn` with no `turnComplete` yet. `interrupted` clears that flag, so a barge-in is not a wake and the model does not repeat the cut-off line.
+
 ### 4.2 Who owes the next turn
 
 | Who owes | When | If they stay silent | Phase |
 |---|---|---|---|
 | Gemini | Caller finished a turn and there has been no model activity | Hidden probe | `ivr` or `human`. Off in `hold` |
-| The other party | Model finished a spoken turn | "are you still there?" | `human` only |
+| The other party | Model finished a spoken turn | a short varied check-in | any phase except `hold` |
 | Nobody | Hold, or a turn is in progress | Nothing | `hold`, or mid-turn |
 
 The timers are exclusive. Caller speech clears Gemini-owes until they finish.
@@ -75,9 +77,9 @@ A check-in nudge that gets no model activity within `probeAckMs` is the same kin
 
 ### 4.4 Spoken check-in
 
-Only in `human`, after audio was sent to Twilio and then `turnComplete`. A bare `set_phase` or `ack` does not arm it.
+After audio was sent to Twilio and then `turnComplete`, in any phase except `hold`. Stream start also arms it, so a silent pickup is not stuck waiting for the bot to have spoken. `ack` does not count as speech and does not move that timer. A bare `set_phase` does not arm a new one. `hold` stays quiet.
 
-After `theirSilenceMs` (8000) with no caller speech, the bridge tells the model to say "hello, are you still there?" and nothing else. A spoken check-in, including one the model starts on its own, counts as a try and restarts the timer. After `stillThereMaxTries` (2), the bridge tells the model to say a brief goodbye and call `end_call`. That is a normal hangup, not `gemini_unrecoverable`.
+After `theirSilenceMs` (12000) with no caller speech, the bridge sends a hidden note. It says the other person has been quiet for about that many seconds, and tells the model to check in in its own short words, never repeating a prior check-in. Examples in the note: "you still with me?", "hello?", "did I lose you?". The note is not a line to read aloud. A spoken check-in, including one the model starts on its own, counts as a try and restarts the timer. After `stillThereMaxTries` (2), the bridge tells the model to say a brief goodbye and call `end_call`. That is a normal hangup, not `gemini_unrecoverable`. Both knobs live in `LIVENESS_DEFAULTS`. The note's seconds are `theirSilenceMs`, so a caller override stays in one place.
 
 ### 4.5 Phase
 
@@ -85,7 +87,7 @@ After `theirSilenceMs` (8000) with no caller speech, the bridge tells the model 
 
 | Phase | Gemini-owes probe | They-owe check-in |
 |---|---|---|
-| `ivr` | On | Off |
+| `ivr` | On | On, after a spoken model turn |
 | `hold` | Off | Off |
 | `human` | On | On, after a spoken model turn |
 
@@ -103,7 +105,7 @@ Prompt: on hold, call `set_phase` hold and say nothing. Never write `[On hold]`.
 
 No fixed total cap.
 
-A failure is a probe timeout, a close we did not initiate, or a new socket that misses `setupComplete` within `connectTimeoutMs` (8000). Not failures: our own close, `goAway`, and the polite `end_call` after check-ins.
+A failure is a probe timeout, a close we did not initiate, or a new socket that misses `setupComplete` within `connectTimeoutMs` (8000). Not failures: our own close, a `goAway` handover, and the polite `end_call` after check-ins.
 
 Backoff for consecutive failures: 0, 0.5, 1, 2, 4s, plus small jitter. `maxFailuresInWindow` (4) inside `failureWindowMs` (60000) hangs up with `gemini_unrecoverable`. The list clears when a probe is answered or a model turn reaches `turnComplete`.
 
@@ -115,11 +117,31 @@ Twilio `timeLimit` (`--max-minutes`, default 30) remains the absolute backstop.
 
 The fresh prompt gets the transcript and the phase. Caller audio during the gap is buffered and the whole buffer is replayed. Cap `pendingAudioMaxMs` 60000 (about 3000 frames of 20ms). Older frames drop off the front. Replay is a burst, same as today.
 
-No wake on an idle drop. If `modelAudioThisTurn` is set (audio already sent to Twilio, no `turnComplete` yet), one wake says to finish the sentence and not apologise. A transcript-only partial is not mid-sentence: the other party did not hear it. It is still flushed into the resume prompt.
+No wake on an idle drop. If `modelAudioThisTurn` is set (audio already sent to Twilio, no `turnComplete` yet), one wake says to finish the sentence and not apologise. `interrupted` clears that flag, so a barge-in does not wake. A transcript-only partial is not mid-sentence: the other party did not hear it. It is still flushed into the resume prompt.
 
 `RECONNECT_APOLOGY_MS` stays because the post-tool hangup grace uses it.
 
 Bracket-only output (`[On hold]`, `(silence)`) is not transcript and not resume text. If the first output-transcript delta of a turn starts with `[` or `(`, the bridge sends Twilio `clear` and drops the rest of that turn's audio. A few hundred milliseconds can already have played if audio beat the transcript.
+
+### 4.8 Barge-in is ours
+
+Server VAD kept cutting the story on "mhm". `automaticActivityDetection.disabled` is true. The client sends `activityStart` and `activityEnd`. Live API: those signals are allowed only when automatic detection is off, and `START_OF_ACTIVITY_INTERRUPTS` cuts the model at `activityStart`. Caller audio is always streamed live. It is not withheld.
+
+While the bot is quiet, speech opens `activityStart` immediately and `activityEnd` after `ACTIVITY_END_SILENCE_MS` (400). While the bot is audible, speech under `BARGE_SUSTAIN_MS` (1000) is a backchannel: no `activityStart`, no Twilio `clear`. At 1000ms it is a barge-in. Playback continues until output transcription hits `.` `!` or `?`, a Twilio mark at that chunk, or `BARGE_IN_MAX_GRACE_MS` (500), whichever first. Then Twilio `clear` and `activityStart`. Audio from before `activityStart` is sent again once, because a manual-VAD turn is the audio after `activityStart`. If the caller stops and the burst was under `BARGE_MIN_CONTENT_MS` (1500), a hidden note tells the model to say "sorry, go ahead" and wait. Otherwise the prompt says continue from the exact place it stopped, and never restart.
+
+Call `1ee23b833dfa` went deaf after a cap that fired once the caller had already stopped. That path sent `activityStart` and `activityEnd` but left `bargeDetectedAt` set, so later speech never opened a turn. Closing the turn now clears the barge flags. `turnComplete`, `interrupted`, and a reconnect do the same, and an open activity is closed first so every start has one end. If local speech lasts `VAD_TRANSCRIPT_WATCHDOG_MS` (4000) with no input transcript, the bridge logs `vad_resync`, sends `activityEnd`, then a fresh `activityStart`. The log also gets `activity_start`, `activity_end`, and `vad_state`.
+
+### 4.10 Greeting kick
+
+Call `b90f5599a28e` went `human` at pickup, a probe `ack` counted as the model having answered, and the bot stayed silent for about 30s. `ack` is not speech. On stream start the bridge arms a check-in, and if nobody speaks for `GREET_KICK_MS` (2000) it sends "The call is connected. No one has spoken. Greet the other person now". Real caller speech or bot audio cancels that kick. `ack` does not.
+
+### 4.9 goAway handover
+
+`goAway` is the server saying this socket will be aborted (`timeLeft`, on `fe24dbe15245` that was `300s`). Opening a second socket with the same resumption handle while the first is still open gets `1008` `BidiGenerateContent session is already connected to an existing client`, logged as `gemini_ws_close` with `recovery: standby_aborted`. That handover is not a failure and does not count toward the reconnect limit.
+
+On `goAway`, if a model turn is open, wait for `turnComplete` or a deadline, whichever comes first. The deadline is `min(GOAWAY_TURN_WAIT_MS, timeLeft - GOAWAY_TIMELEFT_MARGIN_MS)` (8000 and 15000). An idle turn waits 0. Unknown `timeLeft` uses the 8s cap. The old socket is closed, and the new one is opened only after that close. Caller audio during that gap uses the existing replay buffer. No wake unless audio was already sent and `turnComplete` had not arrived. A barge-in clears that flag, so it does not wake.
+
+Test only, off by default: `--test-goaway-after <sec>` or `TEST_GOAWAY_AFTER` runs this same handler with `timeLeft` `60s` and logs `gemini_go_away` `{synthetic:true}`. `--test-goaway-every <sec>` or `TEST_GOAWAY_EVERY` repeats it. Example: `node src/call.js --to +15551234567 --goal "..." --test-goaway-after 45 --test-goaway-every 45`.
 
 ## 5. Diagrams
 
@@ -139,7 +161,7 @@ Removed: `gemini_deaf_watchdog`, `fresh_resume_wake`.
 
 Stats: `probesSent`, `probesAnswered`, `probeTimeouts`, `probeAnswerLatency` (p50, p95), `checkInsSent`, `reconnects`, `phaseChanges`, `callerTurnsNeverEnded`.
 
-Knobs on `createGeminiSession`, defaults in `LIVENESS_DEFAULTS`: `probeAfterMs` 5000, `probeAckMs` 3000, `probeMinGapMs` 20000, `callerEndQuietMs` 800, `modelBusyWindowMs` 2000, `theirSilenceMs` 8000, `stillThereMaxTries` 2, `holdSpeechGraceMs` 12000, `holdCheckMinGapMs` 60000, `pendingAudioMaxMs` 60000, `maxFailuresInWindow` 4, `failureWindowMs` 60000, `backoffMs` `[0, 500, 1000, 2000, 4000]`, `connectTimeoutMs` 8000, `speechRmsThreshold` 350, `initialPhase` `ivr`, `callerTurnOpenMs` 30000.
+Knobs on `createGeminiSession`, defaults in `LIVENESS_DEFAULTS`: `probeAfterMs` 5000, `probeAckMs` 3000, `probeMinGapMs` 20000, `callerEndQuietMs` 800, `modelBusyWindowMs` 2000, `theirSilenceMs` 12000, `stillThereMaxTries` 2, `holdSpeechGraceMs` 12000, `holdCheckMinGapMs` 60000, `pendingAudioMaxMs` 60000, `maxFailuresInWindow` 4, `failureWindowMs` 60000, `backoffMs` `[0, 500, 1000, 2000, 4000]`, `connectTimeoutMs` 8000, `speechRmsThreshold` 350, `initialPhase` `ivr`, `callerTurnOpenMs` 30000.
 
 `faultInjection: { dropGeminiOutputAfterMs }` ignores Gemini output on the first socket after that delay. Off by default. Not settable from the MCP server. For a live test Matthew runs himself.
 

@@ -4,7 +4,7 @@
  *
  * One signal, onModelActivity, clears a reply the model owes. Silence on hold
  * is not a freeze. A hidden ack probe is. In human, a finished spoken turn
- * arms "are you still there?" and then a polite end_call.
+ * arms a natural check-in, then a polite end_call.
  */
 
 export const LIVENESS_DEFAULTS = {
@@ -13,7 +13,7 @@ export const LIVENESS_DEFAULTS = {
   probeMinGapMs: 20000,
   callerEndQuietMs: 800,
   modelBusyWindowMs: 2000,
-  theirSilenceMs: 8000,
+  theirSilenceMs: 12000,
   stillThereMaxTries: 2,
   holdSpeechGraceMs: 12000,
   holdCheckMinGapMs: 60000,
@@ -34,8 +34,18 @@ export const PROBE_REPLY_TEXT =
 export const PROBE_PHASE_TEXT =
   'System check, not from the caller. Is a live person speaking to you, or is it a recording? Call `set_phase` with `human` or `hold`. Do not speak.';
 
-export const CHECK_IN_TEXT =
-  'The other party has been silent. Say a short "hello, are you still there?" out loud, and nothing else.';
+/** Hidden note. The model picks the words. Seconds come from theirSilenceMs. */
+export function checkInNote(silenceMs = LIVENESS_DEFAULTS.theirSilenceMs) {
+  const seconds = Math.max(1, Math.round(Number(silenceMs) / 1000));
+  return (
+    `Hidden note, not words to read aloud. The other person has been quiet for about ${seconds} seconds. ` +
+    'Check in naturally in your own short words. Never repeat a check-in you already said. ' +
+    'Vary it, for example "you still with me?", "hello?", or "did I lose you?". ' +
+    'Say only that check-in.'
+  );
+}
+
+export const CHECK_IN_TEXT = checkInNote();
 
 export const END_POLITELY_TEXT =
   'The other party is still silent after you checked in. Say a brief polite goodbye and call `end_call`.';
@@ -91,6 +101,9 @@ export function createLiveness(opts = {}) {
   let holdSpeechEndedAt = null;
   let armedTheyOwe = false;
   let theyOweSince = null;
+  let botHasSpoken = false;
+  let connectCheckIn = false;
+  let heldTheyOweSince = null;
   let stillThereTries = 0;
   let checkInSentAt = null;
   let failures = [];
@@ -140,6 +153,7 @@ export function createLiveness(opts = {}) {
     status !== 'ending';
 
   function clearTheyOwe() {
+    connectCheckIn = false;
     armedTheyOwe = false;
     theyOweSince = null;
     stillThereTries = 0;
@@ -148,6 +162,7 @@ export function createLiveness(opts = {}) {
   }
 
   function onCallerStarted() {
+    connectCheckIn = false;
     if (status === 'probing') probing = null;
     if (status === 'gemini_owes' || status === 'probing') {
       geminiOwesSince = null;
@@ -172,6 +187,8 @@ export function createLiveness(opts = {}) {
     }
     callerUnanswered = true;
     if (status === 'gemini_owes') return;
+    if (connectCheckIn && !botHasSpoken) heldTheyOweSince = theyOweSince ?? heldTheyOweSince;
+    else heldTheyOweSince = null;
     armedTheyOwe = false;
     theyOweSince = null;
     stillThereTries = 0;
@@ -201,7 +218,7 @@ export function createLiveness(opts = {}) {
     beginGeminiOwes(now());
   }
 
-  function clearOwedBecauseModelActed(during) {
+  function clearOwedBecauseModelActed(during, tool) {
     if (during === 'probing' && probing) {
       counters.probesAnswered += 1;
       probeAnswerLatencies.push(Math.max(0, now() - probing.sentAt));
@@ -210,6 +227,13 @@ export function createLiveness(opts = {}) {
     geminiOwesSince = null;
     callerUnanswered = false;
     if (during === 'probing') clearFailures();
+    // ack is not speech. A connect check-in stays armed.
+    if (tool === 'ack' && connectCheckIn && !botHasSpoken) {
+      armedTheyOwe = true;
+      theyOweSince = heldTheyOweSince ?? theyOweSince ?? now();
+      status = 'they_owe';
+      return;
+    }
     if (armedTheyOwe) status = 'they_owe';
     else if (status !== 'check_in' && status !== 'ending') status = 'healthy';
   }
@@ -304,7 +328,21 @@ export function createLiveness(opts = {}) {
       finishCallerTurn();
     },
 
+    noteConnect() {
+      if (phase === 'hold' || botHasSpoken) return;
+      connectCheckIn = true;
+      heldTheyOweSince = now();
+      armedTheyOwe = true;
+      stillThereTries = 0;
+      theyOweSince = heldTheyOweSince;
+      if (status === 'healthy' || status === 'gemini_owes') status = 'they_owe';
+    },
+
     onModelActivity({ via, tool } = {}) {
+      if (via === 'audio') {
+        botHasSpoken = true;
+        connectCheckIn = false;
+      }
       const at = now();
       lastModelActivityAt = at;
       if (holdSpeechEndedAt != null && at >= holdSpeechEndedAt) holdSpeechEndedAt = null;
@@ -313,7 +351,7 @@ export function createLiveness(opts = {}) {
       const event = { type: 'model_activity', via, during };
       if (tool) event.tool = tool;
       pushEvent(event);
-      clearOwedBecauseModelActed(during);
+      clearOwedBecauseModelActed(during, tool);
     },
 
     onTurnComplete({ spoken } = {}) {
@@ -321,7 +359,13 @@ export function createLiveness(opts = {}) {
       // A turnComplete racing a reconnect must not wipe the failure just counted.
       if (status !== 'recovering' && status !== 'failed') clearFailures();
       if (status === 'ending' || status === 'failed' || status === 'recovering') return;
-      if (!(spoken && phase === 'human')) return;
+      // Any phase except hold. A greeting while the phase is still ivr is still
+      // the bot waiting on a reply. Hold must stay quiet.
+      if (spoken) {
+        botHasSpoken = true;
+        connectCheckIn = false;
+      }
+      if (!(spoken && phase !== 'hold')) return;
       if (armedTheyOwe || status === 'check_in') {
         stillThereTries += 1;
         armedTheyOwe = true;
@@ -372,7 +416,7 @@ export function createLiveness(opts = {}) {
         status = 'gemini_owes';
         return;
       }
-      if (armedTheyOwe && phase === 'human') {
+      if (armedTheyOwe && phase !== 'hold') {
         theyOweSince = now();
         status = 'they_owe';
         return;
@@ -461,7 +505,7 @@ export function createLiveness(opts = {}) {
         }
       }
 
-      if (status === 'they_owe' && phase === 'human' && canNudge() && theyOweSince != null) {
+      if (status === 'they_owe' && phase !== 'hold' && canNudge() && theyOweSince != null) {
         if (at - theyOweSince >= cfg.theirSilenceMs) {
           if (stillThereTries >= cfg.stillThereMaxTries) {
             status = 'ending';
@@ -473,7 +517,7 @@ export function createLiveness(opts = {}) {
             checkInSentAt = at;
             counters.checkInsSent += 1;
             pushEvent({ type: 'check_in_sent', try: tryN, phase });
-            pushAction({ type: 'check_in', try: tryN, text: CHECK_IN_TEXT, phase });
+            pushAction({ type: 'check_in', try: tryN, text: checkInNote(cfg.theirSilenceMs), phase });
           }
         }
       }

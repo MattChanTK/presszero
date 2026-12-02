@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   CHECK_IN_TEXT,
+  checkInNote,
   createLiveness,
   END_POLITELY_TEXT,
   isBracketOnlyText,
@@ -18,7 +19,7 @@ function harness(overrides = {}) {
     probeMinGapMs: 20000,
     callerEndQuietMs: 800,
     modelBusyWindowMs: 2000,
-    theirSilenceMs: 8000,
+    theirSilenceMs: 12000,
     stillThereMaxTries: 2,
     holdSpeechGraceMs: 12000,
     holdCheckMinGapMs: 60000,
@@ -64,6 +65,7 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
     { via: 'tool', tool: 'ack' },
     { via: 'audio' },
     { via: 'transcript' },
+    { via: 'turn' },
     { via: 'tool', tool: 'send_dtmf' },
     { via: 'tool', tool: 'set_phase' },
   ]) {
@@ -222,33 +224,55 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   assert.equal(again.actions.some((a) => a.kind === 'phase_check'), true, 'a new speech turn can check again');
 }
 
-// 9. They-owe only in human, only after a spoken model turn. Two check-ins, then end_call.
+// 9. A spoken greeting checks in even in ivr. Hold does not. Human: two check-ins, then end.
 {
-  const { live, jump } = harness();
-  live.onTurnComplete({ spoken: true });
-  let step = jump(8000);
-  assert.equal(step.actions.length, 0, 'ivr does not check in');
+  const note = checkInNote(LIVENESS_DEFAULTS.theirSilenceMs);
+  assert.equal(note, CHECK_IN_TEXT);
+  assert.match(note, /quiet for about 12 seconds/);
+  assert.match(note, /your own short words/);
+  assert.match(note, /you still with me\?/);
+  assert.match(note, /did I lose you\?/);
+  assert.doesNotMatch(note, /are you still there/i);
 
+  const greeted = harness();
+  greeted.live.onTurnComplete({ spoken: true });
+  let step = greeted.jump(8000);
+  assert.equal(step.actions.length, 0, '8s is not long enough to check in');
+  step = greeted.jump(4000);
+  assert.equal(step.actions[0].type, 'check_in', 'a greeting in ivr still checks in');
+  assert.equal(step.actions[0].text, note);
+
+  const held = harness();
+  held.live.requestPhase('hold', 'model');
+  held.live.takeEvents();
+  held.live.onTurnComplete({ spoken: true });
+  step = held.jump(12000);
+  assert.equal(step.actions.filter((a) => a.type === 'check_in').length, 0, 'hold does not check in');
+
+  const { live, jump } = harness();
   live.requestPhase('human', 'model');
   live.takeEvents();
   live.onModelActivity({ via: 'tool', tool: 'set_phase' });
   live.onTurnComplete({ spoken: false });
-  step = jump(8000);
+  step = jump(12000);
   assert.equal(step.actions.length, 0, 'a bare set_phase does not arm they-owe');
 
   live.onTurnComplete({ spoken: true });
-  step = jump(7999);
+  step = jump(8000);
+  assert.equal(step.actions.length, 0, '8s is not long enough to check in');
+  step = jump(3999);
   assert.equal(step.actions.length, 0);
   step = jump(1);
   assert.equal(step.actions[0].type, 'check_in');
   assert.equal(step.actions[0].try, 1);
-  assert.equal(step.actions[0].text, CHECK_IN_TEXT);
+  assert.equal(step.actions[0].text, note);
   live.onTurnComplete({ spoken: true });
-  step = jump(8000);
+  step = jump(12000);
   assert.equal(step.actions[0].type, 'check_in');
   assert.equal(step.actions[0].try, 2);
+  assert.equal(step.actions[0].text, note);
   live.onTurnComplete({ spoken: true });
-  step = jump(8000);
+  step = jump(12000);
   assert.equal(step.actions[0].type, 'end_politely');
   assert.equal(step.actions[0].text, END_POLITELY_TEXT);
   assert.equal(step.events.some((e) => e.type === 'check_in_exhausted'), true);
@@ -280,7 +304,34 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   assert.equal(isBracketOnlyText(''), false);
 }
 
+// Connect arms a check-in. ack is not speech and does not move that timer.
+{
+  const connected = harness();
+  connected.live.noteConnect();
+  let step = connected.jump(11999);
+  assert.equal(step.actions.length, 0);
+  step = connected.jump(1);
+  assert.equal(step.actions[0].type, 'check_in');
+
+  const masked = harness();
+  masked.live.noteConnect();
+  masked.live.requestPhase('human', 'model', { rearm: true });
+  assert.equal(masked.live.status(), 'gemini_owes');
+  masked.live.onModelActivity({ via: 'tool', tool: 'ack' });
+  assert.equal(masked.live.status(), 'they_owe', 'ack does not count as having spoken');
+  step = masked.jump(11999);
+  assert.equal(step.actions.filter((a) => a.type === 'check_in').length, 0);
+  step = masked.jump(1);
+  assert.equal(step.actions[0].type, 'check_in');
+
+  const held = harness();
+  held.live.requestPhase('hold', 'model');
+  held.live.noteConnect();
+  assert.equal(held.jump(12000).actions.filter((a) => a.type === 'check_in').length, 0);
+}
+
 assert.equal(LIVENESS_DEFAULTS.probeAfterMs, 5000);
+assert.equal(LIVENESS_DEFAULTS.theirSilenceMs, 12000);
 assert.equal(LIVENESS_DEFAULTS.stillThereMaxTries, 2);
 assert.equal(LIVENESS_DEFAULTS.pendingAudioMaxMs, 60000);
 assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);

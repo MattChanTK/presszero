@@ -26,7 +26,7 @@ const TOOLS = [
   {
     name: 'place_phone_call',
     description:
-      'Place a real outbound AI phone call using Twilio Media Streams + Gemini Live API (with automatic IVR DTMF navigation, hold patience, barge-in, and saved transcripts). SAFETY: Always show the user the exact `to` number, `goal`, and context facts and obtain explicit approval before calling with dry_run=false. Never include SSNs, full card/bank numbers, or passwords.',
+      'Place a real outbound AI phone call using Twilio Media Streams + Gemini Live API (with automatic IVR DTMF navigation, hold patience, and saved transcripts). SAFETY: Always show the user the exact `to` number, `goal`, and context facts and obtain explicit approval before calling with dry_run=false. Never include SSNs, full card/bank numbers, or passwords.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -53,6 +53,10 @@ const TOOLS = [
         voice: {
           type: 'string',
           description: 'Gemini Live voice override (e.g. "Charon", "Kore", "Aoede"). Defaults to .env GEMINI_VOICE.',
+        },
+        language: {
+          type: 'string',
+          description: 'BCP-47 language the other person speaks (default en-US). Passed as --language.',
         },
         max_minutes: {
           type: 'number',
@@ -118,6 +122,7 @@ function buildCliArgsAndEnv(args) {
   if (args.context_file) cliArgs.push('--context-file', String(args.context_file));
   if (args.caller_name) cliArgs.push('--caller-name', String(args.caller_name));
   if (args.voice) cliArgs.push('--voice', String(args.voice));
+  if (args.language) cliArgs.push('--language', String(args.language));
   if (args.max_minutes) cliArgs.push('--max-minutes', String(args.max_minutes));
   if (args.dry_run) cliArgs.push('--dry-run');
 

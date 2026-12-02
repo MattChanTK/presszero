@@ -3,7 +3,7 @@
 CLI entry point (`npm run call` / `presszero` bin) that validates `.env`, starts a public tunnel + local bridge server, places an outbound Twilio call, and waits for completion.
 
 ## Key Flow
-1. Parses flags (`--to`, `--goal`, `--context`, `--context-file`, `--caller-name`, `--voice`, `--model`, `--max-minutes`, `--public-url`, `--dry-run`).
+1. Parses flags (`--to`, `--goal`, `--context`, `--context-file`, `--caller-name`, `--voice`, `--language`, `--model`, `--max-minutes`, `--public-url`, `--dry-run`, `--test-goaway-after`, `--test-goaway-every`).
 2. In `--dry-run`, prints config status and the generated system prompt without dialing.
 3. Starts `startBridgeServer` on `PORT` (default `8787`) and opens a public HTTPS tunnel:
    - `PUBLIC_URL` / `--public-url` if provided
