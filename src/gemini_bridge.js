@@ -53,6 +53,7 @@ export const BARGE_IN_MAX_GRACE_MS = 1500;
 export const BARGE_MIN_CONTENT_MS = 1500;
 export const ACTIVITY_END_SILENCE_MS = 600;
 export const BOT_AUDIBLE_MS = 1200;
+export const VAD_TRANSCRIPT_WATCHDOG_MS = 4000;
 export const GREET_KICK_TEXT =
   'The call is connected. No one has spoken. Greet the other person now in one short line, then wait.';
 export const SORRY_GO_AHEAD_TEXT =
@@ -325,6 +326,9 @@ export function createGeminiSession({
   let bargeSpeechDur = 0;
   let bargeMarkWaiting = null;
   let bargeMarkSeq = 0;
+  let activityOpenedAt = null;
+  let lastInputTranscriptAt = null;
+  let vadResyncedForBurst = false;
   const bargeLeadIn = [];
   let sawAnyTurnActivity = false;
   let lastBotAudioAtMs = null;
@@ -843,8 +847,61 @@ export function createGeminiSession({
     return at - lastBotAudioAtMs < BOT_AUDIBLE_MS;
   };
 
-  const sendActivity = (kind) => {
+  const logVad = (type, extra = {}) => {
+    callRecord.events.push({
+      time: new Date(now()).toISOString(),
+      type,
+      speech: speechActive,
+      activity: activityOpen,
+      barge: bargeDetectedAt != null,
+      ...extra,
+    });
+    notifyUpdate();
+  };
+
+  const sendActivity = (kind, reason) => {
     sendToGemini({ realtimeInput: { [kind]: {} } });
+    if (kind === 'activityStart') {
+      activityOpen = true;
+      activityOpenedAt = now();
+      logVad('activity_start', { reason });
+    } else if (kind === 'activityEnd') {
+      activityOpen = false;
+      activityOpenedAt = null;
+      logVad('activity_end', { reason });
+    }
+  };
+
+  const closeActivity = (reason) => {
+    if (!activityOpen) return;
+    sendActivity('activityEnd', reason);
+  };
+
+  const openActivity = (reason) => {
+    if (activityOpen) closeActivity('before_' + reason);
+    sendActivity('activityStart', reason);
+    const copy = bargeLeadIn.splice(0, bargeLeadIn.length);
+    while (copy.length) sendPcmBatch(copy.splice(0, BATCH_FRAMES));
+  };
+
+  const clearBargeFlags = () => {
+    bargeDetectedAt = null;
+    bargeCleared = false;
+    bargeMarkWaiting = null;
+    bargeSpeechDur = 0;
+  };
+
+  // Drop a stuck barge or an open turn. Every start already sent gets one end.
+  const resetVad = (reason) => {
+    const dirty = activityOpen || speechActive || bargeDetectedAt != null;
+    closeActivity(reason);
+    speechActive = false;
+    speechStartedAt = null;
+    lastSpeechAt = null;
+    clearBargeFlags();
+    bargeLeadIn.length = 0;
+    vadResyncedForBurst = false;
+    if (dirty) logVad('vad_reset', { reason });
   };
 
   const cancelGreet = () => {
@@ -852,28 +909,18 @@ export function createGeminiSession({
     cancelSpeakFirst();
   };
 
-  // Manual VAD. Audio is always streamed live. activityStart is what interrupts,
-  // so it is sent only for a real turn: immediately when the bot is quiet, or
-  // after the barge grace when the bot was talking. The lead-in before
-  // activityStart is resent once so the turn includes those words.
   const commitBargeClear = (reason) => {
     if (!bargeDetectedAt || bargeCleared || closed) return;
     bargeCleared = true;
     bargeMarkWaiting = null;
     sendTwilioClear();
-    if (!activityOpen) {
-      sendActivity('activityStart');
-      activityOpen = true;
-      const copy = bargeLeadIn.splice(0, bargeLeadIn.length);
-      while (copy.length) sendPcmBatch(copy.splice(0, BATCH_FRAMES));
-    }
+    if (!activityOpen) openActivity('barge_' + reason);
+    logVad('barge_clear', { reason });
     if (!speechActive) {
-      sendActivity('activityEnd');
-      activityOpen = false;
+      closeActivity('barge_' + reason);
       if (bargeSpeechDur < BARGE_MIN_CONTENT_MS) sendHiddenTurn(SORRY_GO_AHEAD_TEXT);
+      clearBargeFlags();
     }
-    callRecord.events.push({ time: new Date(now()).toISOString(), type: 'barge_clear', reason });
-    notifyUpdate();
   };
 
   const maybeBargeGrace = (at) => {
@@ -892,6 +939,17 @@ export function createGeminiSession({
     commitBargeClear('sentence');
   };
 
+  const maybeVadWatchdog = (at) => {
+    if (!speechActive || speechStartedAt == null || vadResyncedForBurst) return;
+    if (at - speechStartedAt < VAD_TRANSCRIPT_WATCHDOG_MS) return;
+    if (lastInputTranscriptAt != null && lastInputTranscriptAt >= speechStartedAt) return;
+    vadResyncedForBurst = true;
+    logVad('vad_resync', { speechMs: at - speechStartedAt });
+    closeActivity('watchdog');
+    clearBargeFlags();
+    openActivity('watchdog');
+  };
+
   const onCallerFrame = (pcmBuf) => {
     const at = now();
     const rms = computePcm16Rms(pcmBuf);
@@ -901,6 +959,8 @@ export function createGeminiSession({
       if (!speechActive) {
         speechActive = true;
         speechStartedAt = at;
+        vadResyncedForBurst = false;
+        logVad('vad_state', { edge: 'speech_start', audible });
       }
       lastSpeechAt = at;
       if (!activityOpen && bargeLeadIn.length < 200) bargeLeadIn.push(pcmBuf);
@@ -908,28 +968,30 @@ export function createGeminiSession({
         live.onCallerEnergy(rms);
       } else if (!audible && !bargeDetectedAt) {
         cancelGreet();
-        sendActivity('activityStart');
-        activityOpen = true;
+        openActivity('caller');
         live.onCallerEnergy(rms);
       } else if (audible && !bargeDetectedAt && at - speechStartedAt >= BARGE_SUSTAIN_MS) {
         bargeDetectedAt = at;
+        logVad('vad_state', { edge: 'barge_detected' });
       }
     } else if (speechActive && lastSpeechAt != null && at - lastSpeechAt >= ACTIVITY_END_SILENCE_MS) {
       bargeSpeechDur = lastSpeechAt - speechStartedAt;
       speechActive = false;
+      logVad('vad_state', { edge: 'speech_end', durMs: bargeSpeechDur });
       if (activityOpen) {
-        sendActivity('activityEnd');
-        activityOpen = false;
+        closeActivity('silence');
         live.onServerCallerTurnEnd();
-        if (bargeDetectedAt && bargeSpeechDur < BARGE_MIN_CONTENT_MS) sendHiddenTurn(SORRY_GO_AHEAD_TEXT);
-        bargeDetectedAt = null;
-        bargeCleared = false;
+        if (bargeDetectedAt && bargeCleared && bargeSpeechDur < BARGE_MIN_CONTENT_MS) {
+          sendHiddenTurn(SORRY_GO_AHEAD_TEXT);
+        }
+        clearBargeFlags();
       }
       speechStartedAt = null;
       lastSpeechAt = null;
       if (!bargeDetectedAt) bargeLeadIn.length = 0;
     }
     maybeBargeGrace(at);
+    maybeVadWatchdog(at);
     maybeFireGreet();
   };
 
@@ -1138,6 +1200,7 @@ export function createGeminiSession({
 
   function connectGemini({ mode = 'initial' } = {}) {
     if (closed) return;
+    if (mode !== 'initial') resetVad('reconnect');
     geminiReady = false;
     const ws = createWebSocket(wsUrl);
     geminiWs = ws;
@@ -1350,16 +1413,16 @@ export function createGeminiSession({
         if (sc.interrupted) {
           cancelHangup('interrupted');
           modelAudioThisTurn = false;
-          // Real barge-in. Clear Twilio so the cut-off line stops. Cancel first so a
-          // mark echoed for the cleared buffer cannot hang up.
           sendTwilioClear();
           flushTurn();
+          resetVad('interrupted');
           maybeFinishGoAway();
         }
 
         if (sc.inputTranscription?.text) {
           stats.inputTranscriptionCount++;
           stats.lastInputTranscriptionAt = stats.lastServerContentAt;
+          lastInputTranscriptAt = now();
           const themKind = classifyNonSpeech(sc.inputTranscription.text);
           if (hangupPending && themKind !== 'silence') {
             cancelHangup('user_spoke');
@@ -1433,6 +1496,7 @@ export function createGeminiSession({
             hangupCloseAudioAfterTurn = false;
           }
           live.onTurnComplete({ spoken });
+          resetVad('turn_complete');
           drainLiveness();
           if (hangupDeferMark && !hangupPostToolAudio) armHangupGrace();
           releaseHangupMarkHold();

@@ -2103,4 +2103,91 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   gTwilio.emit('close');
 }
 
+// 26. A barge cap that fires after the caller already stopped must not stick the VAD.
+//     Replay: cap -> bot reply -> caller speaks while the bot is quiet -> one start and one end.
+//     Two caps in a row, then a normal turn, still pair.
+{
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const quiet = Buffer.alloc(160, 0xff).toString('base64');
+  let t = 0;
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const callRecord = {
+    callId: 'vad-stuck',
+    callSid: 'CA_STUCK',
+    goal: 'Tell a story',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    now: () => t,
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_STUCK', callSid: 'CA_STUCK' } });
+  const ws = sockets[0];
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  const push = (payload, ms) => {
+    const steps = Math.max(1, Math.round(ms / 20));
+    for (let i = 0; i < steps; i++) {
+      t += 20;
+      twilioWs.receive({ event: 'media', media: { payload } });
+    }
+  };
+  const bot = () => {
+    ws.receive({
+      serverContent: {
+        modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+      },
+    });
+  };
+  const marks = () => ({
+    start: ws.sent.filter((m) => m.realtimeInput?.activityStart).length,
+    end: ws.sent.filter((m) => m.realtimeInput?.activityEnd).length,
+  });
+
+  const bargeThenStop = () => {
+    bot();
+    push(loud, 1040);
+    push(quiet, 800);
+    push(quiet, 800);
+    assert.ok(callRecord.events.some((e) => e.type === 'barge_clear' && e.reason === 'cap'));
+  };
+  bargeThenStop();
+  bargeThenStop();
+  let paired = marks();
+  assert.equal(paired.start, paired.end, 'two barge caps each close their activity');
+  assert.ok(paired.start >= 2);
+
+  ws.receive({ serverContent: { outputTranscription: { text: "I can continue whenever you're ready" } } });
+  ws.receive({ serverContent: { turnComplete: true } });
+  push(quiet, 1500);
+  paired = marks();
+  push(loud, 400);
+  push(quiet, 700);
+  const after = marks();
+  assert.equal(after.start, paired.start + 1, 'caller speech while the bot is quiet opens one activity');
+  assert.equal(after.end, paired.end + 1, 'that activity gets one activityEnd');
+  assert.equal(after.start, after.end);
+  assert.ok(callRecord.events.some((e) => e.type === 'activity_start'));
+  assert.ok(callRecord.events.some((e) => e.type === 'activity_end'));
+  assert.ok(callRecord.events.some((e) => e.type === 'vad_state'));
+  twilioWs.emit('close');
+}
+
 console.log('All Gemini bridge tests passed!');

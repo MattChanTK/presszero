@@ -2,6 +2,11 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 Barge cap left the activity machine stuck
+- Call `1ee23b833dfa` heard two barge caps (`How come the tree...`, `orange apple`) and the bot said it could continue. After that, no caller transcripts at all. Check-in twice, then `end_call` `no_response`. `errors` was empty.
+- Root cause: `commitBargeClear` on a caller who had already stopped sent `activityStart` and `activityEnd`, then left `bargeDetectedAt` set and `bargeCleared` true. The next utterance requires `!bargeDetectedAt` to open a turn, so every later word was ignored.
+- The clear now drops those flags when it closes the turn. `turnComplete`, `interrupted`, and reconnect reset the machine and close an open activity first. Sustained local speech with no input transcript for 4s logs `vad_resync` and sends `activityEnd` then a new `activityStart`. `activity_start`, `activity_end`, and `vad_state` are on the call log.
+
 ## 2026-12-02 We own barge-in, and a silent pickup gets a greeting
 - Call `b90f5599a28e`: phase went `human` at pickup, a probe `ack` masked the silence, and the bot did not greet for ~30s. `ack` is not speech. Stream start arms a check-in. If nobody speaks for `GREET_KICK_MS` (2000) the bridge says to greet now. Real speech or bot audio cancels that. `ack` does not.
 - "Okay, stop the story" made the model call `end_call`. The prompt now says stopping a story is not hanging up. `end_call` is a clear goodbye, "I'm done", or a finished goal. If it is ambiguous, ask "anything else, or should I let you go?"
