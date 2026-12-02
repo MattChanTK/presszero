@@ -1,0 +1,19 @@
+sequenceDiagram
+  participant T as Twilio
+  participant B as Bridge
+  participant G as Gemini Live
+  T->>B: caller audio, then quiet
+  B->>G: audio
+  Note over G: model is stuck, socket still open
+  Note over B: no model activity for probeAfterMs, Gemini owes
+  B->>G: probe text, hidden, turnComplete true
+  Note over B: wait probeAckMs
+  Note over B: no model activity, probe_timeout
+  B->>G: close 1000
+  B->>G: open new socket, setup with transcript
+  G-->>B: setupComplete
+  B->>G: whole caller buffer, up to 60s
+  Note over B: no spoken wake, Gemini still owes
+  G-->>B: audio reply
+  B->>T: audio
+  Note over B: model activity resets the failure count

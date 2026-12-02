@@ -1,0 +1,416 @@
+import assert from 'node:assert/strict';
+import {
+  CHECK_IN_TEXT,
+  createLiveness,
+  END_POLITELY_TEXT,
+  isBracketOnlyText,
+  LIVENESS_DEFAULTS,
+  PROBE_PHASE_TEXT,
+  PROBE_REPLY_TEXT,
+} from './liveness.js';
+
+function harness(overrides = {}) {
+  let t = 0;
+  const live = createLiveness({
+    now: () => t,
+    probeAfterMs: 5000,
+    probeAckMs: 3000,
+    probeMinGapMs: 20000,
+    callerEndQuietMs: 800,
+    modelBusyWindowMs: 2000,
+    theirSilenceMs: 8000,
+    stillThereMaxTries: 2,
+    holdSpeechGraceMs: 12000,
+    holdCheckMinGapMs: 60000,
+    callerTurnOpenMs: 30000,
+    speechRmsThreshold: 350,
+    ...overrides,
+  });
+  live.setRuntime({ geminiReady: true, toolPending: false, hangupPending: false, reconnecting: false });
+  const jump = (ms) => {
+    t += ms;
+    live.tick();
+    return { events: live.takeEvents(), actions: live.takeActions() };
+  };
+  return { live, jump, at: () => t };
+}
+
+function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
+  live.onCallerEnergy(1000);
+  if (loudMs) jump(loudMs);
+  live.onCallerEnergy(1000);
+  return jump(quietMs);
+}
+
+// 1. Finished caller turn, model silent: one reply probe, then no second until a new debt.
+{
+  const { live, jump } = harness();
+  finishCaller(live, jump);
+  let step = jump(4999);
+  assert.equal(step.actions.length, 0);
+  step = jump(1);
+  assert.equal(step.actions.length, 1);
+  assert.equal(step.actions[0].type, 'probe');
+  assert.equal(step.actions[0].kind, 'reply_owed');
+  assert.equal(step.actions[0].text, PROBE_REPLY_TEXT);
+  assert.equal(step.events[0].type, 'probe_sent');
+  step = jump(1000);
+  assert.equal(step.actions.filter((a) => a.type === 'probe').length, 0, 'one probe per owed reply');
+}
+
+// 2. ack, audio, transcript, send_dtmf, set_phase during the probe window all clear the debt.
+{
+  for (const activity of [
+    { via: 'tool', tool: 'ack' },
+    { via: 'audio' },
+    { via: 'transcript' },
+    { via: 'tool', tool: 'send_dtmf' },
+    { via: 'tool', tool: 'set_phase' },
+  ]) {
+    const { live, jump } = harness();
+    finishCaller(live, jump);
+    const sent = jump(5000);
+    assert.equal(sent.actions[0]?.type, 'probe');
+    live.onModelActivity(activity);
+    const ev = live.takeEvents();
+    assert.equal(ev[0].type, 'model_activity');
+    assert.equal(ev[0].during, 'probing');
+    assert.equal(ev[0].via, activity.via);
+    const after = jump(3000);
+    assert.equal(after.actions.some((a) => a.type === 'probe_timeout'), false);
+    assert.equal(live.status(), 'healthy');
+    assert.equal(live.stats().probesAnswered, 1);
+  }
+}
+
+// 3. Model activity before probeAfterMs resets the timer.
+{
+  const { live, jump } = harness();
+  finishCaller(live, jump);
+  jump(4000);
+  live.onModelActivity({ via: 'tool', tool: 'send_dtmf' });
+  live.takeEvents();
+  const step = jump(5000);
+  assert.equal(step.actions.some((a) => a.type === 'probe'), false);
+  assert.equal(live.status(), 'healthy');
+}
+
+// 4. No activity in the probe window: probe_timeout, debt kept for the fresh session.
+{
+  const { live, jump } = harness();
+  finishCaller(live, jump);
+  jump(5000);
+  const timed = jump(3000);
+  assert.equal(timed.actions[0].type, 'probe_timeout');
+  assert.equal(timed.events[0].type, 'probe_timeout');
+  assert.equal(live.status(), 'recovering');
+  live.noteReady();
+  assert.equal(live.status(), 'gemini_owes');
+  const again = jump(5000);
+  assert.equal(again.actions[0]?.kind, 'reply_owed', 'fresh session is probed after probeAfterMs');
+}
+
+// 5. No probe while busy, tool pending, hangup pending, not ready, or on hold.
+{
+  const { live, jump } = harness({ probeAfterMs: 500, modelBusyWindowMs: 2000, probeMinGapMs: 0 });
+  live.onModelActivity({ via: 'audio' });
+  finishCaller(live, jump, { loudMs: 0, quietMs: 800 });
+  let step = jump(500);
+  assert.equal(step.actions.length, 0, 'model still inside the busy window');
+  step = jump(1500);
+  assert.equal(step.actions[0]?.type, 'probe');
+  live.onModelActivity({ via: 'tool', tool: 'ack' });
+  live.takeEvents();
+
+  finishCaller(live, jump, { loudMs: 0, quietMs: 800 });
+  live.setRuntime({ toolPending: true });
+  step = jump(5000);
+  assert.equal(step.actions.length, 0);
+  live.setRuntime({ toolPending: false, hangupPending: true });
+  step = jump(5000);
+  assert.equal(step.actions.length, 0);
+  live.setRuntime({ hangupPending: false, geminiReady: false });
+  step = jump(5000);
+  assert.equal(step.actions.length, 0);
+  live.setRuntime({ geminiReady: true });
+
+  live.requestPhase('hold', 'model');
+  live.takeEvents();
+  finishCaller(live, jump, { loudMs: 0, quietMs: 800 });
+  step = jump(30000);
+  assert.equal(step.actions.filter((a) => a.kind === 'reply_owed').length, 0);
+}
+
+// 6. Continuous loud audio never ends the caller turn: zero probes.
+{
+  const { live, jump } = harness({ callerTurnOpenMs: 1000 });
+  for (let i = 0; i < 20; i++) {
+    live.onCallerEnergy(2000);
+    jump(500);
+  }
+  assert.equal(live.stats().probesSent, 0);
+  assert.ok(live.stats().callerTurnsNeverEnded >= 1);
+}
+
+// 7. Phase transitions. Entering human re-arms the timer and does not ask the model to speak.
+{
+  const { live, jump } = harness();
+  assert.equal(live.phase(), 'ivr');
+  let changed = live.requestPhase('hold', 'model');
+  assert.equal(changed.changed, true);
+  changed = live.requestPhase('hold', 'model');
+  assert.equal(changed.changed, false);
+  assert.equal(live.takeEvents().filter((e) => e.type === 'phase_change').length, 1);
+
+  finishCaller(live, jump);
+  const unanswered = live.callerUnanswered();
+  assert.equal(unanswered, false, 'hold does not owe a reply');
+  live.requestPhase('ivr', 'model');
+  live.takeEvents();
+  finishCaller(live, jump);
+  assert.equal(live.callerUnanswered(), true);
+  live.onModelActivity({ via: 'tool', tool: 'set_phase' });
+  live.takeEvents();
+  const human = live.requestPhase('human', 'model', { rearm: true });
+  assert.equal(human.changed, true);
+  const ev = live.takeEvents();
+  assert.equal(ev.some((e) => e.type === 'phase_change' && e.to === 'human' && e.source === 'model'), true);
+  assert.equal(live.takeActions().length, 0, 'entering human does not send a speak prompt');
+  const probe = jump(5000);
+  assert.equal(probe.actions[0]?.kind, 'reply_owed');
+}
+
+// 8. Hold: music, quiet, and silence do nothing. A finished speech turn gets one phase check.
+{
+  const { live, jump } = harness({ holdCheckMinGapMs: 0 });
+  live.requestPhase('hold', 'model');
+  live.takeEvents();
+  live.onCallerKind('music');
+  live.onCallerEnergy(2000);
+  jump(500);
+  live.onCallerEnergy(0);
+  jump(20000);
+  live.onCallerKind('silence');
+  jump(20000);
+  assert.equal(live.stats().probesSent, 0);
+
+  live.onCallerKind('speech');
+  live.onCallerEnergy(2000);
+  jump(100);
+  jump(800);
+  assert.equal(live.stats().probesSent, 0, 'grace has not elapsed');
+  let step = jump(12000);
+  assert.equal(step.actions[0]?.kind, 'phase_check');
+  assert.equal(step.actions[0].text, PROBE_PHASE_TEXT);
+  live.onModelActivity({ via: 'tool', tool: 'set_phase' });
+  const answered = live.requestPhase('hold', 'check');
+  assert.equal(answered.changed, false);
+  live.takeEvents();
+  live.takeActions();
+
+  live.onCallerKind('music');
+  live.onCallerEnergy(2000);
+  jump(500);
+  jump(30000);
+  assert.equal(live.stats().probesSent, 1, 'music after the speech turn does not check again');
+
+  live.onCallerKind('speech');
+  live.onCallerEnergy(2000);
+  jump(100);
+  jump(800);
+  const again = jump(12000);
+  assert.equal(again.actions.some((a) => a.kind === 'phase_check'), true, 'a new speech turn can check again');
+}
+
+// 9. They-owe only in human, only after a spoken model turn. Two check-ins, then end_call.
+{
+  const { live, jump } = harness();
+  live.onTurnComplete({ spoken: true });
+  let step = jump(8000);
+  assert.equal(step.actions.length, 0, 'ivr does not check in');
+
+  live.requestPhase('human', 'model');
+  live.takeEvents();
+  live.onModelActivity({ via: 'tool', tool: 'set_phase' });
+  live.onTurnComplete({ spoken: false });
+  step = jump(8000);
+  assert.equal(step.actions.length, 0, 'a bare set_phase does not arm they-owe');
+
+  live.onTurnComplete({ spoken: true });
+  step = jump(7999);
+  assert.equal(step.actions.length, 0);
+  step = jump(1);
+  assert.equal(step.actions[0].type, 'check_in');
+  assert.equal(step.actions[0].try, 1);
+  assert.equal(step.actions[0].text, CHECK_IN_TEXT);
+  live.onTurnComplete({ spoken: true });
+  step = jump(8000);
+  assert.equal(step.actions[0].type, 'check_in');
+  assert.equal(step.actions[0].try, 2);
+  live.onTurnComplete({ spoken: true });
+  step = jump(8000);
+  assert.equal(step.actions[0].type, 'end_politely');
+  assert.equal(step.actions[0].text, END_POLITELY_TEXT);
+  assert.equal(step.events.some((e) => e.type === 'check_in_exhausted'), true);
+}
+
+// 10. Caller speech clears they-owe. A spontaneous spoken check-in counts as a try.
+{
+  const { live, jump } = harness();
+  live.requestPhase('human', 'model');
+  live.takeEvents();
+  live.onTurnComplete({ spoken: true });
+  jump(4000);
+  live.onTurnComplete({ spoken: true });
+  const early = jump(4000);
+  assert.equal(early.actions.length, 0, 'spontaneous check-in restarts the silence timer');
+  live.onCallerEnergy(1000);
+  const cleared = jump(100);
+  assert.equal(cleared.actions.some((a) => a.type === 'check_in' || a.type === 'end_politely'), false);
+  assert.equal(live.status(), 'healthy');
+}
+
+// 11. Bracket-only stage directions.
+{
+  assert.equal(isBracketOnlyText('[On hold]'), true);
+  assert.equal(isBracketOnlyText('(silence)'), true);
+  assert.equal(isBracketOnlyText('[On hold] [silence]'), true);
+  assert.equal(isBracketOnlyText('Hello [note]'), false);
+  assert.equal(isBracketOnlyText('[On hold] hello'), false);
+  assert.equal(isBracketOnlyText(''), false);
+}
+
+assert.equal(LIVENESS_DEFAULTS.probeAfterMs, 5000);
+assert.equal(LIVENESS_DEFAULTS.stillThereMaxTries, 2);
+assert.equal(LIVENESS_DEFAULTS.pendingAudioMaxMs, 60000);
+assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
+
+// 12. Three failures reconnect. The fourth hangs up. A healthy turn resets the streak.
+{
+  const { live, jump } = harness({
+    maxFailuresInWindow: 4,
+    failureWindowMs: 60000,
+    backoffMs: [0, 500, 1000, 2000, 4000],
+    jitter: () => 0,
+  });
+  assert.equal(live.noteFailure('ws_close').backoffMs, 0);
+  assert.equal(live.noteFailure('ws_close').backoffMs, 500);
+  const third = live.noteFailure('ws_close');
+  assert.equal(third.action, 'reconnect');
+  assert.equal(third.failuresInWindow, 3);
+  assert.equal(third.backoffMs, 1000);
+  const fourth = live.noteFailure('ws_close');
+  assert.equal(fourth.action, 'hangup');
+  assert.equal(fourth.failuresInWindow, 4);
+
+  const reset = harness({
+    maxFailuresInWindow: 4,
+    failureWindowMs: 60000,
+    backoffMs: [0, 500, 1000, 2000, 4000],
+    jitter: () => 0,
+  });
+  reset.live.noteFailure('ws_close');
+  reset.live.noteFailure('ws_close');
+  reset.live.noteReady();
+  reset.live.onTurnComplete({ spoken: false });
+  const again = reset.live.noteFailure('ws_close');
+  assert.equal(again.action, 'reconnect');
+  assert.equal(again.backoffMs, 0);
+  assert.equal(again.failuresInWindow, 1);
+
+  const spread = harness({
+    maxFailuresInWindow: 4,
+    failureWindowMs: 60000,
+    backoffMs: [0],
+    jitter: () => 0,
+  });
+  for (let i = 0; i < 9; i++) {
+    const decision = spread.live.noteFailure('probe_timeout');
+    assert.equal(decision.action, 'reconnect', `failure ${i + 1} over 10 minutes must not hang up`);
+    spread.live.noteReady();
+    spread.live.onTurnComplete({ spoken: false });
+    spread.jump(70000);
+  }
+}
+
+// Air Canada c4876334e6b6. Nine deaf-watchdog fires were hold audio with a live socket.
+// Times are ms after connectedAt 2026-12-02T05:07:52.086Z. No phone numbers.
+{
+  const connected = Date.parse('2026-12-02T05:07:52.086Z');
+  const at = (iso) => Date.parse(iso) - connected;
+  const holdAt = at('2026-12-02T05:09:39.496Z');
+  const speechAt = at('2026-12-02T05:10:16.383Z');
+  const endAt = at('2026-12-02T05:11:52.625Z');
+  const modelBeats = [
+    { t: at('2026-12-02T05:07:58.967Z'), activity: { via: 'tool', tool: 'send_dtmf' } },
+    { t: at('2026-12-02T05:08:10.856Z'), activity: { via: 'audio' } },
+    { t: at('2026-12-02T05:08:12.621Z'), activity: { via: 'transcript' } },
+  ];
+
+  const replay = ({ withholdPhase }) => {
+    let t = 0;
+    const seen = new Set();
+    let phaseSet = false;
+    let speechNoted = false;
+    const actions = [];
+    const live = createLiveness({
+      now: () => t,
+      jitter: () => 0,
+    });
+    live.setRuntime({ geminiReady: true });
+    while (t <= endAt) {
+      const sinceHold = t - holdAt;
+      const quiet = sinceHold >= 0 && sinceHold % 18000 >= 10000;
+      if (!quiet) live.onCallerEnergy(2000);
+      for (const beat of modelBeats) {
+        if (!seen.has(beat.t) && beat.t >= t && beat.t < t + 100) {
+          seen.add(beat.t);
+          live.onModelActivity(beat.activity);
+        }
+      }
+      if (!withholdPhase && !phaseSet && t >= holdAt) {
+        live.onModelActivity({ via: 'tool', tool: 'set_phase' });
+        live.requestPhase('hold', 'model');
+        phaseSet = true;
+      }
+      if (!speechNoted && t >= speechAt) {
+        live.onCallerKind('speech');
+        speechNoted = true;
+      }
+      live.tick();
+      const stepActions = live.takeActions();
+      live.takeEvents();
+      for (const action of stepActions) {
+        actions.push({ t, ...action });
+        if (action.type === 'probe' && action.kind === 'phase_check') {
+          live.onModelActivity({ via: 'tool', tool: 'set_phase' });
+          live.requestPhase('hold', 'check');
+        } else if (action.type === 'probe') {
+          live.onModelActivity({ via: 'tool', tool: 'ack' });
+        }
+      }
+      t += 100;
+    }
+    return { actions, stats: live.stats() };
+  };
+
+  const held = replay({ withholdPhase: false });
+  const replyProbes = held.actions.filter((a) => a.kind === 'reply_owed');
+  const phaseChecks = held.actions.filter((a) => a.kind === 'phase_check');
+  assert.equal(replyProbes.length, 0, 'hold must not probe the Air Canada music gaps');
+  assert.ok(phaseChecks.length <= 1, 'at most one phase check for the speech announcement');
+  assert.equal(held.actions.filter((a) => a.type === 'check_in' || a.type === 'end_politely').length, 0);
+  assert.equal(held.actions.filter((a) => a.type === 'probe_timeout').length, 0);
+  assert.equal(held.stats.reconnects, 0);
+
+  const open = replay({ withholdPhase: true });
+  const owed = open.actions.filter((a) => a.kind === 'reply_owed');
+  assert.ok(owed.length >= 1, 'without set_phase, a long quiet gap still probes');
+  for (let i = 1; i < owed.length; i++) {
+    assert.ok(owed[i].t - owed[i - 1].t >= 20000, 'probes stay at least probeMinGapMs apart');
+  }
+  assert.equal(open.actions.filter((a) => a.type === 'probe_timeout').length, 0);
+  assert.equal(open.stats.reconnects, 0);
+}
+
+console.log('All liveness tests passed!');

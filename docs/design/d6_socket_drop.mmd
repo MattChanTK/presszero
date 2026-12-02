@@ -1,0 +1,16 @@
+sequenceDiagram
+  participant T as Twilio
+  participant B as Bridge
+  participant G as Gemini Live
+  G--xB: socket closed 1011 or 1007
+  Note over B: log gemini_ws_close, count one failure
+  B-->>T: keep line open, buffer caller audio up to 60s
+  B->>G: new socket after backoff, setup with transcript and phase
+  G-->>B: setupComplete
+  B->>G: whole buffered audio
+  alt audio already sent to Twilio, no turnComplete yet
+    B->>G: wake turn, finish the sentence
+  else model was idle
+    Note over B: silent, nothing spoken
+  end
+  Note over B: 4 failures in 60s would hang up, one failure does not

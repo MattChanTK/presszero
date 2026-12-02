@@ -1,0 +1,18 @@
+sequenceDiagram
+  participant T as Twilio
+  participant B as Bridge
+  participant G as Gemini Live
+  T->>B: caller audio
+  B->>G: realtimeInput audio
+  Note over B: caller went quiet, Gemini owes, timer starts
+  G-->>B: audio, or send_dtmf, or any toolCall
+  Note over B: model activity, timer cleared, no probe
+  T->>B: caller audio
+  B->>G: realtimeInput audio
+  Note over B: caller quiet, no activity for probeAfterMs
+  B->>G: clientContent probe text, turnComplete true
+  G-->>B: toolCall ack
+  B->>G: toolResponse ok
+  Note over B: ack is model activity, healthy, no reconnect
+  G-->>B: late reply to caller, audio passes through
+  B->>T: audio

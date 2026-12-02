@@ -1,0 +1,27 @@
+stateDiagram-v2
+  direction TB
+  [*] --> Healthy
+
+  Healthy --> GeminiOwes: caller turn ended, phase not hold
+  GeminiOwes --> Healthy: model activity
+  GeminiOwes --> Healthy: caller speaks again
+  GeminiOwes --> Probing: no activity for probeAfterMs
+  Probing --> Healthy: model activity
+  Probing --> Recovering: no activity within probeAckMs
+
+  Healthy --> TheyOwe: model turn complete, phase human
+  TheyOwe --> Healthy: they start speaking
+  TheyOwe --> CheckIn: silent theirSilenceMs, tries left
+  CheckIn --> TheyOwe: spoken check-in
+  TheyOwe --> Ending: silent, no tries left
+  Ending --> [*]: polite end_call
+
+  Healthy --> Recovering: socket drop
+  GeminiOwes --> Recovering: socket drop
+  Probing --> Recovering: socket drop
+  TheyOwe --> Recovering: socket drop
+  Recovering --> GeminiOwes: ready, Gemini still owes
+  Recovering --> TheyOwe: ready, they still owe
+  Recovering --> Healthy: ready, nothing owed
+  Recovering --> Failed: K failures in the window
+  Failed --> [*]: hang up gemini_unrecoverable

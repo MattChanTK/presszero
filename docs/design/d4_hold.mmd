@@ -1,0 +1,25 @@
+sequenceDiagram
+  participant T as Twilio
+  participant B as Bridge
+  participant G as Gemini Live
+  T->>B: IVR says please hold
+  B->>G: audio
+  G-->>B: toolCall set_phase hold
+  B->>G: toolResponse ok
+  Note over B: phase is hold, probes off, check-ins off
+  loop music, gaps, silence, then music again
+    T->>B: hold audio
+    B->>G: audio
+    Note over B: nothing, no probe, no phase check, no check-in
+  end
+  T->>B: recorded announcement, a finished speech turn
+  Note over B: holdSpeechGraceMs of model silence
+  B->>G: phase check text, hidden, turnComplete true
+  G-->>B: toolCall set_phase hold
+  Note over B: still a recording, stay in hold
+  T->>B: live agent says hello
+  B->>G: audio
+  G-->>B: toolCall set_phase human
+  Note over B: bridge only re-arms timers, does not tell the model to speak
+  G-->>B: audio, model greets because of the call goal
+  B->>T: audio
