@@ -326,7 +326,10 @@ for (const sample of [
   assert.deepEqual(ws2.sent[0].setup.sessionResumption, {});
   const sysText = ws2.sent[0].setup.systemInstruction.parts[0].text;
   assert.match(sysText, /## Conversation So Far/);
+  assert.match(sysText, /Current phase: ivr/);
   assert.match(sysText, /- Them: Pizza please/);
+  assert.match(sysText, /Do not mention a drop or apologize/);
+  assert.doesNotMatch(sysText, /Sorry, I think we got cut off for a second/);
 
   const greet = ws1.sent.filter((m) => m.clientContent);
   assert.equal(greet.length, 1);
@@ -334,23 +337,9 @@ for (const sample of [
 
   assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0);
   ws2.receive({ setupComplete: {} });
-  // Continuation prompt, not a second greeting.
-  const wake = ws2.sent.filter((m) => m.clientContent);
-  assert.equal(wake.length, 1);
-  assert.equal(wake[0].clientContent.turnComplete, true);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /reconnect was seamless/);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /no apology/);
-  assert.doesNotMatch(wake[0].clientContent.turns[0].parts[0].text, /Sorry, I think we got cut off for a second/);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /Do not re-introduce yourself/);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /just call end_call and do not apologize/);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /ask them to repeat it/);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /Do not wrap up/);
-  assert.doesNotMatch(wake[0].clientContent.turns[0].parts[0].text, /Greet the person/);
-  assert.match(sysText, /Sorry, I think we got cut off for a second/);
-  assert.match(sysText, /call end_call and do not apologize/);
-  assert.match(sysText, /ask them to repeat it/);
-  assert.match(sysText, /Do not wrap up/);
-  assert.match(sysText, /Do not wait for the other party to speak first/);
+  // Idle drop: replay buffered audio, do not force the model to speak.
+  assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0);
+  assert.ok(callRecord.events.some((e) => e.type === 'reconnect' && e.cause === 'ws_close' && e.mode === 'fresh'));
 
   twilioWs.emit('close');
 }
@@ -644,9 +633,8 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   ws2.open();
   const sysText = ws2.sent[0].setup.systemInstruction.parts[0].text;
   assert.match(sysText, /AI: The premium is fifty/);
-  assert.match(sysText, /Sorry, I think we got cut off for a second/);
-  assert.match(sysText, /call end_call and do not apologize/);
-  assert.match(sysText, /Do not wait for the other party to speak first/);
+  assert.match(sysText, /Current phase: ivr/);
+  assert.doesNotMatch(sysText, /Sorry, I think we got cut off for a second/);
 
   const frameB64 = Buffer.alloc(160, linearToMulawSample(100)).toString('base64');
   twilioWs.receive({ event: 'media', media: { payload: frameB64 } });
@@ -655,20 +643,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   const kinds = ws2.sent.map((m) =>
     m.realtimeInput?.audio ? 'audio' : m.clientContent ? 'wake' : m.setup ? 'setup' : 'other'
   );
-  assert.deepEqual(kinds, ['setup', 'audio', 'wake']);
-  assert.match(
-    ws2.sent.find((m) => m.clientContent).clientContent.turns[0].parts[0].text,
-    /Sorry, I think we got cut off for a second/
-  );
-  assert.match(
-    ws2.sent.find((m) => m.clientContent).clientContent.turns[0].parts[0].text,
-    /just call end_call and do not apologize/
-  );
-  assert.match(
-    ws2.sent.find((m) => m.clientContent).clientContent.turns[0].parts[0].text,
-    /ask them to repeat it/
-  );
-  assert.match(sysText, /ask them to repeat it/);
+  assert.deepEqual(kinds, ['setup', 'audio'], 'transcript-only partial is not a mid-sentence wake');
 
   twilioWs.emit('close');
 }
@@ -848,12 +823,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   ws2.open();
   assert.match(ws2.sent[0].setup.systemInstruction.parts[0].text, /AI: Still working on the quote/);
   ws2.receive({ setupComplete: {} });
-  const wake = ws2.sent.filter((m) => m.clientContent);
-  assert.equal(wake.length, 1);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /Sorry, I think we got cut off for a second/);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /just call end_call and do not apologize/);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /ask them to repeat it/);
-  assert.match(wake[0].clientContent.turns[0].parts[0].text, /Do not wrap up/);
+  assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0, 'probe reconnect stays silent without audio already played');
 
   ws1.receive({
     serverContent: { outputTranscription: { text: 'Still working on the quote' }, turnComplete: true },
@@ -955,6 +925,10 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     voice: 'Charon',
     speakFirstDelayMs: 5000,
     deafWatchdogMs: 0,
+    backoffMs: [0, 0, 0, 0],
+    jitter: () => 0,
+    maxFailuresInWindow: 4,
+    failureWindowMs: 60000,
     onHangupRequested: () => {
       hangups++;
     },
@@ -970,14 +944,14 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
 
   twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_UNREC', callSid: 'CA_UNREC' } });
 
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < 4; i++) {
     const ws = sockets[i];
     ws.open();
     ws.close(1011, Buffer.from('unavailable'));
-    if (i < 8) assert.equal(hangups, 0, `Hangup too early on close ${i + 1}`);
+    if (i < 3) assert.equal(hangups, 0, `Hangup too early on close ${i + 1}`);
   }
 
-  assert.equal(sockets.length, 9);
+  assert.equal(sockets.length, 4);
   assert.equal(hangups, 1);
   assert.equal(finished, 1);
   assert.equal(callRecord.endReason, 'gemini_unrecoverable');
@@ -1019,6 +993,8 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     probeMinGapMs: 0,
     callerEndQuietMs: 15,
     modelBusyWindowMs: 5,
+    backoffMs: [0, 0, 0, 0],
+    jitter: () => 0,
     speechRmsThreshold: 350,
     onHangupRequested: () => {
       hangups++;
@@ -1036,28 +1012,28 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_UNREC_DEAF', callSid: 'CA_UNREC_DEAF' } });
   const loudB64 = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
 
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < 4; i++) {
     const ws = sockets[i];
     ws.open();
     ws.receive({ setupComplete: {} });
     await new Promise((r) => setTimeout(r, 10));
     twilioWs.receive({ event: 'media', media: { payload: loudB64 } });
     await new Promise((r) => setTimeout(r, 140));
-    if (i < 8) {
+    if (i < 3) {
       assert.equal(sockets.length, i + 2, `Expected a fresh socket after probe timeout ${i + 1}`);
       assert.equal(hangups, 0);
     }
   }
 
-  assert.equal(sockets.length, 9);
+  assert.equal(sockets.length, 4);
   assert.equal(hangups, 1);
   assert.equal(finished, 1);
   assert.equal(callRecord.endReason, 'gemini_unrecoverable');
   assert.equal(callRecord.events.filter((e) => e.type === 'bridge_hangup').length, 1);
-  assert.equal(callRecord.events.filter((e) => e.type === 'probe_timeout').length, 9);
+  assert.equal(callRecord.events.filter((e) => e.type === 'probe_timeout').length, 4);
 }
 
-// 16. Apology only when the drop is noticeable: cut-off turn, or bot-audio gap over the threshold
+// 16. A finished turn reconnects silently. Audio already played, with no turnComplete, gets one mid-sentence wake.
 {
   const pcm24k = Buffer.alloc(960);
   for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
@@ -1115,29 +1091,58 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
     ws2.receive({ setupComplete: {} });
     const wake = ws2.sent.find((m) => m.clientContent);
     twilioWs.emit('close');
-    return wake.clientContent.turns[0].parts[0].text;
+    return wake;
   };
 
-  const quick = await run({ reconnectApologyMs: RECONNECT_APOLOGY_MS, waitMs: 0 });
-  assert.match(quick, /reconnect was seamless/);
-  assert.match(quick, /no apology/);
-  assert.match(quick, /just call end_call and do not apologize/);
-  assert.match(quick, /ask them to repeat it/);
-  assert.doesNotMatch(quick, /Sorry, I think we got cut off for a second/);
+  const finished = await run({ reconnectApologyMs: RECONNECT_APOLOGY_MS, waitMs: 50 });
+  assert.equal(finished, undefined, 'a turn that already reached turnComplete does not wake');
 
-  const slow = await run({ reconnectApologyMs: 30, waitMs: 50 });
-  assert.match(slow, /Sorry, I think we got cut off for a second/);
-  assert.match(slow, /noticed a cut-off/);
-  assert.match(slow, /just call end_call and do not apologize/);
-  assert.match(slow, /ask them to repeat it/);
-  assert.match(slow, /Do not wrap up/);
-  assert.doesNotMatch(slow, /reconnect was seamless/);
-
-  // Gap above the base but under p95+margin must not apologize. 2000 would have.
-  const observed = await run({ reconnectApologyMs: 100, waitMs: 150, p95: 3056 });
-  assert.match(observed, /reconnect was seamless/);
-  assert.match(observed, /ask them to repeat it/);
-  assert.doesNotMatch(observed, /Sorry, I think we got cut off for a second/);
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const callRecord = {
+    callId: 'mid-sentence',
+    callSid: 'CA_MID',
+    goal: 'Get a quote',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_MID', callSid: 'CA_MID' } });
+  const ws1 = sockets[0];
+  ws1.open();
+  ws1.receive({ setupComplete: {} });
+  ws1.receive({
+    serverContent: {
+      modelTurn: {
+        parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+      },
+    },
+  });
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'media').length, 1);
+  ws1.close(1011, Buffer.from('unavailable'));
+  const ws2 = sockets[1];
+  ws2.open();
+  ws2.receive({ setupComplete: {} });
+  const wake = ws2.sent.find((m) => m.clientContent);
+  assert.ok(wake);
+  assert.match(wake.clientContent.turns[0].parts[0].text, /cut off mid-sentence/);
+  assert.doesNotMatch(wake.clientContent.turns[0].parts[0].text, /Sorry, I think we got cut off for a second/);
+  twilioWs.emit('close');
 }
 
 // 17. turn_latency: last input transcription, activityEnd wins, one event per bot turn, p50/p95
@@ -1631,6 +1636,74 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.equal(gemini25.sent[0].setup.model, 'models/gemini-2.5-flash-native-audio-latest');
   assert.equal(gemini25.sent[0].setup.generationConfig.thinkingConfig.thinkingBudget, -1);
   twilio25.emit('close');
+}
+
+// 22. Caller audio during a gap is kept up to the cap and the whole buffer is replayed. Bracket-only output is dropped.
+{
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const callRecord = {
+    callId: 'buffer1',
+    callSid: 'CA_BUF',
+    goal: 'Hold the line',
+    context: '',
+    callerName: 'Alex',
+    transcript: [],
+    events: [],
+    errors: [],
+  };
+  createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    pendingAudioMaxMs: 100,
+    backoffMs: [0],
+    jitter: () => 0,
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets.push(ws);
+      return ws;
+    },
+  }).attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_BUF', callSid: 'CA_BUF' } });
+  const ws1 = sockets[0];
+  ws1.open();
+  ws1.receive({ setupComplete: {} });
+  ws1.receive({ serverContent: { outputTranscription: { text: '[On hold]' } } });
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  ws1.receive({
+    serverContent: {
+      modelTurn: {
+        parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }],
+      },
+      turnComplete: true,
+    },
+  });
+  assert.equal(callRecord.transcript.some((t) => t.text === '[On hold]'), false);
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'media').length, 0, 'bracket audio is not played');
+  assert.ok(twilioWs.sent.some((m) => m.event === 'clear'));
+
+  ws1.close(1007, Buffer.from('down'));
+  const frame = Buffer.alloc(160, linearToMulawSample(400)).toString('base64');
+  for (let i = 0; i < 8; i++) twilioWs.receive({ event: 'media', media: { payload: frame } });
+  const ws2 = sockets[1];
+  ws2.open();
+  ws2.receive({ setupComplete: {} });
+  const replay = ws2.sent.filter((m) => m.realtimeInput?.audio);
+  const replayBytes = replay.reduce(
+    (sum, msg) => sum + Buffer.from(msg.realtimeInput.audio.data, 'base64').length,
+    0
+  );
+  // 100ms cap is 5 frames. Each 20ms mulaw frame becomes 640 bytes of 16k PCM.
+  assert.equal(replayBytes, 5 * 640);
+  assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0);
+  const resumed = formatTranscriptForResume([{ speaker: 'ai', text: '[On hold]' }, { speaker: 'them', text: 'Hello' }]);
+  assert.equal(resumed, '- Them: Hello');
+  twilioWs.emit('close');
 }
 
 console.log('All Gemini bridge tests passed!');

@@ -285,4 +285,52 @@ assert.equal(LIVENESS_DEFAULTS.stillThereMaxTries, 2);
 assert.equal(LIVENESS_DEFAULTS.pendingAudioMaxMs, 60000);
 assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
 
+// 12. Three failures reconnect. The fourth hangs up. A healthy turn resets the streak.
+{
+  const { live, jump } = harness({
+    maxFailuresInWindow: 4,
+    failureWindowMs: 60000,
+    backoffMs: [0, 500, 1000, 2000, 4000],
+    jitter: () => 0,
+  });
+  assert.equal(live.noteFailure('ws_close').backoffMs, 0);
+  assert.equal(live.noteFailure('ws_close').backoffMs, 500);
+  const third = live.noteFailure('ws_close');
+  assert.equal(third.action, 'reconnect');
+  assert.equal(third.failuresInWindow, 3);
+  assert.equal(third.backoffMs, 1000);
+  const fourth = live.noteFailure('ws_close');
+  assert.equal(fourth.action, 'hangup');
+  assert.equal(fourth.failuresInWindow, 4);
+
+  const reset = harness({
+    maxFailuresInWindow: 4,
+    failureWindowMs: 60000,
+    backoffMs: [0, 500, 1000, 2000, 4000],
+    jitter: () => 0,
+  });
+  reset.live.noteFailure('ws_close');
+  reset.live.noteFailure('ws_close');
+  reset.live.noteReady();
+  reset.live.onTurnComplete({ spoken: false });
+  const again = reset.live.noteFailure('ws_close');
+  assert.equal(again.action, 'reconnect');
+  assert.equal(again.backoffMs, 0);
+  assert.equal(again.failuresInWindow, 1);
+
+  const spread = harness({
+    maxFailuresInWindow: 4,
+    failureWindowMs: 60000,
+    backoffMs: [0],
+    jitter: () => 0,
+  });
+  for (let i = 0; i < 9; i++) {
+    const decision = spread.live.noteFailure('probe_timeout');
+    assert.equal(decision.action, 'reconnect', `failure ${i + 1} over 10 minutes must not hang up`);
+    spread.live.noteReady();
+    spread.live.onTurnComplete({ spoken: false });
+    spread.jump(70000);
+  }
+}
+
 console.log('All liveness tests passed!');

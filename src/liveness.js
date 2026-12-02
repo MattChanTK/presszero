@@ -40,6 +40,9 @@ export const CHECK_IN_TEXT =
 export const END_POLITELY_TEXT =
   'The other party is still silent after you checked in. Say a brief polite goodbye and call `end_call`.';
 
+export const MID_SENTENCE_WAKE_TEXT =
+  'You were cut off mid-sentence. The other party already heard the start. Finish that thought in one short line. Do not apologize. Do not re-introduce yourself. Do not call end_call because of the cut-off.';
+
 const PHASES = new Set(['ivr', 'hold', 'human']);
 
 function percentile(values, p) {
@@ -63,6 +66,11 @@ export function isBracketOnlyText(text) {
 export function createLiveness(opts = {}) {
   const cfg = { ...LIVENESS_DEFAULTS, ...opts };
   const now = opts.now || (() => Date.now());
+  const jitterOf =
+    typeof opts.jitter === 'function'
+      ? opts.jitter
+      : (base) =>
+          base > 0 ? Math.floor(Math.random() * Math.min(100, Math.max(1, Math.round(base * 0.1)))) : 0;
 
   let phase = PHASES.has(cfg.initialPhase) ? cfg.initialPhase : 'ivr';
   // healthy | gemini_owes | probing | they_owe | check_in | ending | recovering | failed
@@ -84,6 +92,8 @@ export function createLiveness(opts = {}) {
   let armedTheyOwe = false;
   let theyOweSince = null;
   let stillThereTries = 0;
+  let failures = [];
+  let consecutiveFailures = 0;
 
   const runtime = {
     toolPending: false,
@@ -197,8 +207,42 @@ export function createLiveness(opts = {}) {
     }
     geminiOwesSince = null;
     callerUnanswered = false;
+    if (during === 'probing') clearFailures();
     if (armedTheyOwe) status = 'they_owe';
     else if (status !== 'check_in' && status !== 'ending') status = 'healthy';
+  }
+
+  function clearFailures() {
+    failures = [];
+    consecutiveFailures = 0;
+  }
+
+  function recordFailure(cause) {
+    const at = now();
+    failures.push(at);
+    const cutoff = at - cfg.failureWindowMs;
+    failures = failures.filter((stamp) => stamp >= cutoff);
+    consecutiveFailures += 1;
+    if (failures.length >= cfg.maxFailuresInWindow) {
+      status = 'failed';
+      return {
+        action: 'hangup',
+        reason: 'gemini_unrecoverable',
+        cause,
+        failuresInWindow: failures.length,
+        backoffMs: 0,
+      };
+    }
+    const schedule = Array.isArray(cfg.backoffMs) && cfg.backoffMs.length ? cfg.backoffMs : [0];
+    const base = schedule[Math.min(consecutiveFailures - 1, schedule.length - 1)];
+    status = 'recovering';
+    counters.reconnects += 1;
+    return {
+      action: 'reconnect',
+      cause,
+      failuresInWindow: failures.length,
+      backoffMs: base + jitterOf(base),
+    };
   }
 
   return {
@@ -271,6 +315,9 @@ export function createLiveness(opts = {}) {
     },
 
     onTurnComplete({ spoken } = {}) {
+      // A finished model turn is a healthy session. Probe answers clear the same list.
+      // A turnComplete racing a reconnect must not wipe the failure just counted.
+      if (status !== 'recovering' && status !== 'failed') clearFailures();
       if (status === 'ending' || status === 'failed' || status === 'recovering') return;
       if (!(spoken && phase === 'human')) return;
       if (armedTheyOwe || status === 'check_in') {
@@ -309,6 +356,10 @@ export function createLiveness(opts = {}) {
       // model to speak. `rearm` covers set_phase itself counting as activity.
       if (name === 'human' && (callerUnanswered || rearm)) beginGeminiOwes(now());
       return { ok: true, changed: true };
+    },
+
+    noteFailure(cause) {
+      return recordFailure(cause || 'ws_close');
     },
 
     noteReady() {
@@ -350,8 +401,6 @@ export function createLiveness(opts = {}) {
         counters.probeTimeouts += 1;
         const waitedMs = at - probing.sentAt;
         const kind = probing.kind;
-        pushEvent({ type: 'probe_timeout', waitedMs, phase, kind });
-        pushAction({ type: 'probe_timeout', waitedMs, phase, kind });
         probing = null;
         // A failed reply probe is still the same debt. Drop the token gap so
         // the fresh session can be checked after probeAfterMs, not 20s later.
@@ -359,7 +408,9 @@ export function createLiveness(opts = {}) {
           callerUnanswered = true;
           lastReplyProbeAt = null;
         }
-        status = 'recovering';
+        const decision = recordFailure('probe_timeout');
+        pushEvent({ type: 'probe_timeout', waitedMs, phase, kind });
+        pushAction({ type: 'probe_timeout', waitedMs, phase, kind, decision });
         return;
       }
 
