@@ -101,6 +101,9 @@ export function createLiveness(opts = {}) {
   let holdSpeechEndedAt = null;
   let armedTheyOwe = false;
   let theyOweSince = null;
+  let botHasSpoken = false;
+  let connectCheckIn = false;
+  let heldTheyOweSince = null;
   let stillThereTries = 0;
   let checkInSentAt = null;
   let failures = [];
@@ -150,6 +153,7 @@ export function createLiveness(opts = {}) {
     status !== 'ending';
 
   function clearTheyOwe() {
+    connectCheckIn = false;
     armedTheyOwe = false;
     theyOweSince = null;
     stillThereTries = 0;
@@ -158,6 +162,7 @@ export function createLiveness(opts = {}) {
   }
 
   function onCallerStarted() {
+    connectCheckIn = false;
     if (status === 'probing') probing = null;
     if (status === 'gemini_owes' || status === 'probing') {
       geminiOwesSince = null;
@@ -182,6 +187,8 @@ export function createLiveness(opts = {}) {
     }
     callerUnanswered = true;
     if (status === 'gemini_owes') return;
+    if (connectCheckIn && !botHasSpoken) heldTheyOweSince = theyOweSince ?? heldTheyOweSince;
+    else heldTheyOweSince = null;
     armedTheyOwe = false;
     theyOweSince = null;
     stillThereTries = 0;
@@ -211,7 +218,7 @@ export function createLiveness(opts = {}) {
     beginGeminiOwes(now());
   }
 
-  function clearOwedBecauseModelActed(during) {
+  function clearOwedBecauseModelActed(during, tool) {
     if (during === 'probing' && probing) {
       counters.probesAnswered += 1;
       probeAnswerLatencies.push(Math.max(0, now() - probing.sentAt));
@@ -220,6 +227,13 @@ export function createLiveness(opts = {}) {
     geminiOwesSince = null;
     callerUnanswered = false;
     if (during === 'probing') clearFailures();
+    // ack is not speech. A connect check-in stays armed.
+    if (tool === 'ack' && connectCheckIn && !botHasSpoken) {
+      armedTheyOwe = true;
+      theyOweSince = heldTheyOweSince ?? theyOweSince ?? now();
+      status = 'they_owe';
+      return;
+    }
     if (armedTheyOwe) status = 'they_owe';
     else if (status !== 'check_in' && status !== 'ending') status = 'healthy';
   }
@@ -314,7 +328,21 @@ export function createLiveness(opts = {}) {
       finishCallerTurn();
     },
 
+    noteConnect() {
+      if (phase === 'hold' || botHasSpoken) return;
+      connectCheckIn = true;
+      heldTheyOweSince = now();
+      armedTheyOwe = true;
+      stillThereTries = 0;
+      theyOweSince = heldTheyOweSince;
+      if (status === 'healthy' || status === 'gemini_owes') status = 'they_owe';
+    },
+
     onModelActivity({ via, tool } = {}) {
+      if (via === 'audio') {
+        botHasSpoken = true;
+        connectCheckIn = false;
+      }
       const at = now();
       lastModelActivityAt = at;
       if (holdSpeechEndedAt != null && at >= holdSpeechEndedAt) holdSpeechEndedAt = null;
@@ -323,7 +351,7 @@ export function createLiveness(opts = {}) {
       const event = { type: 'model_activity', via, during };
       if (tool) event.tool = tool;
       pushEvent(event);
-      clearOwedBecauseModelActed(during);
+      clearOwedBecauseModelActed(during, tool);
     },
 
     onTurnComplete({ spoken } = {}) {
@@ -333,6 +361,10 @@ export function createLiveness(opts = {}) {
       if (status === 'ending' || status === 'failed' || status === 'recovering') return;
       // Any phase except hold. A greeting while the phase is still ivr is still
       // the bot waiting on a reply. Hold must stay quiet.
+      if (spoken) {
+        botHasSpoken = true;
+        connectCheckIn = false;
+      }
       if (!(spoken && phase !== 'hold')) return;
       if (armedTheyOwe || status === 'check_in') {
         stillThereTries += 1;

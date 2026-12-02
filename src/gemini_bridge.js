@@ -40,14 +40,23 @@ export const HANGUP_PLAYBACK_MAX_MS = 15000;
 // End stays HIGH with 450ms of silence so a real caller turn still ends promptly.
 export const GOAWAY_TURN_WAIT_MS = 8000;
 export const GOAWAY_TIMELEFT_MARGIN_MS = 15000;
+// We own barge-in. Server VAD is off. START_OF_ACTIVITY_INTERRUPTS cuts the model
+// when we send activityStart (Live API: activity signals are required when
+// automaticActivityDetection.disabled is true, and start-of-activity interrupts).
 export const LIVE_ACTIVITY_DETECTION = {
   activityHandling: 'START_OF_ACTIVITY_INTERRUPTS',
-  disabled: false,
-  prefixPaddingMs: 400,
-  silenceDurationMs: 450,
-  endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
-  startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+  disabled: true,
 };
+export const GREET_KICK_MS = 2000;
+export const BARGE_SUSTAIN_MS = 1000;
+export const BARGE_IN_MAX_GRACE_MS = 1500;
+export const BARGE_MIN_CONTENT_MS = 1500;
+export const ACTIVITY_END_SILENCE_MS = 600;
+export const BOT_AUDIBLE_MS = 1200;
+export const GREET_KICK_TEXT =
+  'The call is connected. No one has spoken. Greet the other person now in one short line, then wait.';
+export const SORRY_GO_AHEAD_TEXT =
+  'You were interrupted by a short noise and the caller stopped. Say a brief "sorry, go ahead" and wait. Do not restart. Do not continue yet.';
 
 /** Protobuf JSON Duration ("300s", "300.5s") or { seconds, nanos } to milliseconds. Unknown is null. */
 export function parseGoAwayTimeLeftMs(timeLeft) {
@@ -160,8 +169,10 @@ export function buildSystemPrompt({
     '- When you are put on hold or in a queue, call `set_phase` with `hold`, then say nothing at all. Never write or say bracketed text such as [On hold].',
     '- Call `set_phase` with `human` the moment a live person speaks to you. Call it with `ivr` when an automated menu returns.',
     languageRule,
-    '- If they interrupt with real words, do not repeat the cut-off sentence. Say a short "oh sorry, go ahead" only when they started a new thought, then answer that. A backchannel or a garbled fragment is not an interruption.',
-    '- A story, explanation, or other long answer is one continuous turn. Do not stop after each sentence. "mhm", "yeah", "ok", and "uh-huh" mean keep going. Do not answer those, and do not pause to ask if they are following.',
+    '- A backchannel ("mhm", "yeah", "ok", "uh-huh") means keep going. It is not an interruption and not a request to stop.',
+    '- If you are actually interrupted, stop and listen. Then continue from the exact place you stopped. Never restart from the beginning. If the bridge says to say "sorry, go ahead", say only that and wait.',
+    '- A story, explanation, or other long answer is one continuous turn. Do not stop after each sentence. Do not pause to ask if they are following.',
+    '- Stopping a story or a topic is not ending the call. Call `end_call` only after a clear goodbye, they say they are done, or the goal is truly complete. If it is ambiguous, ask "anything else, or should I let you go?"',
     '- Never say you asked or said something you did not. If you are unsure what was said, ask a plain question.',
     '- If a live person goes quiet, check in naturally in your own short words. Never repeat a check-in you already said. Vary it ("you still with me?", "hello?", "did I lose you?"). If the bridge asks you to check in, follow that note and say only the check-in. If it asks you to end the call, say a brief goodbye and call `end_call`. After `end_call`, say nothing. Do not announce that the call ended or was terminated.',
     '- Whenever a human representative introduces themselves or you are transferred to a new person, call `set_speaker_name` with their name (e.g. "David", "Nate (Umbrella)") so the transcript labels speakers clearly.',
@@ -222,7 +233,8 @@ export function createGeminiSession({
   language = DEFAULT_GEMINI_LANGUAGE,
   thinkingBudget = Number(process.env.GEMINI_THINKING_BUDGET ?? -1),
   thinkingLevel = process.env.GEMINI_THINKING_LEVEL || '',
-  speakFirstDelayMs = 500,
+  speakFirstDelayMs = GREET_KICK_MS,
+  now = () => Date.now(),
   speechRmsThreshold = LIVENESS_DEFAULTS.speechRmsThreshold,
   probeAfterMs,
   probeAckMs,
@@ -302,6 +314,18 @@ export function createGeminiSession({
   let toolCallInFlight = false;
   let speakFirstTimer = null;
   let speakFirstTriggered = false;
+  let greetArmedAt = null;
+  let greetCancelled = false;
+  let speechActive = false;
+  let speechStartedAt = null;
+  let lastSpeechAt = null;
+  let activityOpen = false;
+  let bargeDetectedAt = null;
+  let bargeCleared = false;
+  let bargeSpeechDur = 0;
+  let bargeMarkWaiting = null;
+  let bargeMarkSeq = 0;
+  const bargeLeadIn = [];
   let sawAnyTurnActivity = false;
   let lastBotAudioAtMs = null;
   let aiTurnInProgress = false;
@@ -503,7 +527,6 @@ export function createGeminiSession({
 
   const sendHiddenTurn = (text) => {
     if (closed || !geminiReady) return;
-    cancelSpeakFirst();
     sendToGemini({
       clientContent: {
         turns: [{ role: 'user', parts: [{ text }] }],
@@ -665,41 +688,21 @@ export function createGeminiSession({
   };
 
   const maybeScheduleSpeakFirst = () => {
-    if (
-      closed ||
-      speakFirstTriggered ||
-      sawAnyTurnActivity ||
-      speakFirstTimer ||
-      callRecord.transcript.length > 0
-    ) {
+    if (closed || speakFirstTriggered || greetCancelled || speakFirstTimer || callRecord.transcript.length > 0) {
       return;
     }
     if (!geminiReady || !streamSid) return;
-    const trigger = () => {
-      speakFirstTimer = null;
-      if (closed || speakFirstTriggered || sawAnyTurnActivity || !geminiReady || !streamSid) return;
-      speakFirstTriggered = true;
-      sendToGemini({
-        clientContent: {
-          turns: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: 'The call just connected. Greet the person briefly and state why you are calling.',
-                },
-              ],
-            },
-          ],
-          turnComplete: true,
-        },
-      });
-    };
-    if (speakFirstDelayMs <= 0) {
-      trigger();
-    } else {
-      speakFirstTimer = setTimeout(trigger, speakFirstDelayMs);
-    }
+    if (speakFirstDelayMs <= 0) maybeFireGreet();
+    else speakFirstTimer = armTimer(() => { speakFirstTimer = null; maybeFireGreet(); }, speakFirstDelayMs);
+  };
+
+  const maybeFireGreet = () => {
+    if (greetArmedAt == null || greetCancelled || speakFirstTriggered || closed || !geminiReady || !streamSid) return;
+    if (callRecord.transcript.length > 0) return;
+    if (now() - greetArmedAt < speakFirstDelayMs) return;
+    speakFirstTriggered = true;
+    cancelSpeakFirst();
+    sendHiddenTurn(GREET_KICK_TEXT);
   };
 
   const armTimer = (fn, ms) => {
@@ -834,7 +837,107 @@ export function createGeminiSession({
     schedulePlaybackMark();
   };
 
+  const botIsAudible = (at) => {
+    if (modelAudioThisTurn) return true;
+    if (lastBotAudioAtMs == null) return false;
+    return at - lastBotAudioAtMs < BOT_AUDIBLE_MS;
+  };
+
+  const sendActivity = (kind) => {
+    sendToGemini({ realtimeInput: { [kind]: {} } });
+  };
+
+  const cancelGreet = () => {
+    greetCancelled = true;
+    cancelSpeakFirst();
+  };
+
+  // Manual VAD. Audio is always streamed live. activityStart is what interrupts,
+  // so it is sent only for a real turn: immediately when the bot is quiet, or
+  // after the barge grace when the bot was talking. The lead-in before
+  // activityStart is resent once so the turn includes those words.
+  const commitBargeClear = (reason) => {
+    if (!bargeDetectedAt || bargeCleared || closed) return;
+    bargeCleared = true;
+    bargeMarkWaiting = null;
+    sendTwilioClear();
+    if (!activityOpen) {
+      sendActivity('activityStart');
+      activityOpen = true;
+      const copy = bargeLeadIn.splice(0, bargeLeadIn.length);
+      while (copy.length) sendPcmBatch(copy.splice(0, BATCH_FRAMES));
+    }
+    if (!speechActive) {
+      sendActivity('activityEnd');
+      activityOpen = false;
+      if (bargeSpeechDur < BARGE_MIN_CONTENT_MS) sendHiddenTurn(SORRY_GO_AHEAD_TEXT);
+    }
+    callRecord.events.push({ time: new Date(now()).toISOString(), type: 'barge_clear', reason });
+    notifyUpdate();
+  };
+
+  const maybeBargeGrace = (at) => {
+    if (!bargeDetectedAt || bargeCleared) return;
+    if (at - bargeDetectedAt >= BARGE_IN_MAX_GRACE_MS) commitBargeClear('cap');
+  };
+
+  const noteBargeSentence = (text) => {
+    if (!bargeDetectedAt || bargeCleared) return;
+    if (!/[.!?]/.test(String(text || ''))) return;
+    if (streamSid && !bargeMarkWaiting) {
+      bargeMarkSeq += 1;
+      bargeMarkWaiting = `pz-barge-${bargeMarkSeq}`;
+      sendToTwilio({ event: 'mark', streamSid, mark: { name: bargeMarkWaiting } });
+    }
+    commitBargeClear('sentence');
+  };
+
+  const onCallerFrame = (pcmBuf) => {
+    const at = now();
+    const rms = computePcm16Rms(pcmBuf);
+    const loud = rms >= speechRmsThreshold;
+    const audible = botIsAudible(at);
+    if (loud) {
+      if (!speechActive) {
+        speechActive = true;
+        speechStartedAt = at;
+      }
+      lastSpeechAt = at;
+      if (!activityOpen && bargeLeadIn.length < 200) bargeLeadIn.push(pcmBuf);
+      if (activityOpen) {
+        live.onCallerEnergy(rms);
+      } else if (!audible && !bargeDetectedAt) {
+        cancelGreet();
+        sendActivity('activityStart');
+        activityOpen = true;
+        live.onCallerEnergy(rms);
+      } else if (audible && !bargeDetectedAt && at - speechStartedAt >= BARGE_SUSTAIN_MS) {
+        bargeDetectedAt = at;
+      }
+    } else if (speechActive && lastSpeechAt != null && at - lastSpeechAt >= ACTIVITY_END_SILENCE_MS) {
+      bargeSpeechDur = lastSpeechAt - speechStartedAt;
+      speechActive = false;
+      if (activityOpen) {
+        sendActivity('activityEnd');
+        activityOpen = false;
+        live.onServerCallerTurnEnd();
+        if (bargeDetectedAt && bargeSpeechDur < BARGE_MIN_CONTENT_MS) sendHiddenTurn(SORRY_GO_AHEAD_TEXT);
+        bargeDetectedAt = null;
+        bargeCleared = false;
+      }
+      speechStartedAt = null;
+      lastSpeechAt = null;
+      if (!bargeDetectedAt) bargeLeadIn.length = 0;
+    }
+    maybeBargeGrace(at);
+    maybeFireGreet();
+  };
+
   const onPlaybackMark = (name) => {
+    if (name && name === bargeMarkWaiting) {
+      commitBargeClear('mark');
+      return;
+    }
     if (!hangupPending || hangupFired || !name || name !== hangupMarkWaiting) return;
     hangupMarkWaiting = null;
     callRecord.events.push({
@@ -1065,10 +1168,6 @@ export function createGeminiSession({
             activityHandling: LIVE_ACTIVITY_DETECTION.activityHandling,
             automaticActivityDetection: {
               disabled: LIVE_ACTIVITY_DETECTION.disabled,
-              prefixPaddingMs: LIVE_ACTIVITY_DETECTION.prefixPaddingMs,
-              silenceDurationMs: LIVE_ACTIVITY_DETECTION.silenceDurationMs,
-              endOfSpeechSensitivity: LIVE_ACTIVITY_DETECTION.endOfSpeechSensitivity,
-              startOfSpeechSensitivity: LIVE_ACTIVITY_DETECTION.startOfSpeechSensitivity,
             },
           },
           // languageCodes is a hint, not a hard lock. Empty means auto-detect, which
@@ -1153,7 +1252,7 @@ export function createGeminiSession({
                   {
                     name: 'end_call',
                     description:
-                      'Hang up after you have already said goodbye out loud. Say nothing after this call. Record a summary of the outcome. Do not announce that the call ended.',
+                      'Hang up after a clear goodbye, they say they are done, or the goal is truly complete. Stopping a story is not ending the call. Say nothing after this call.',
                   parameters: {
                     type: 'OBJECT',
                     properties: {
@@ -1247,7 +1346,6 @@ export function createGeminiSession({
         stats.lastServerContentAt = new Date().toISOString();
         if (sc.inputTranscription?.text || sc.outputTranscription?.text || sc.modelTurn?.parts?.length) {
           sawAnyTurnActivity = true;
-          cancelSpeakFirst();
         }
         if (sc.interrupted) {
           cancelHangup('interrupted');
@@ -1268,7 +1366,10 @@ export function createGeminiSession({
           }
           appendTranscript('them', sc.inputTranscription.text);
           live.onCallerKind(themKind == null ? 'speech' : themKind);
-          if (themKind == null) noteCallerInput(Date.now());
+          if (themKind == null) {
+            noteCallerInput(now());
+            cancelGreet();
+          }
         }
         if (callerActivityEnded(sc)) {
           noteActivityEnd(Date.now());
@@ -1283,6 +1384,7 @@ export function createGeminiSession({
           appendTranscript('ai', delta);
           aiTurnInProgress = true;
           live.onModelActivity({ via: 'transcript' });
+          noteBargeSentence(delta);
         }
 
         const parts = sc.modelTurn?.parts || [];
@@ -1299,8 +1401,9 @@ export function createGeminiSession({
                 streamSid,
                 media: { payload: mulawB64 },
               });
-              const botFirstMs = Date.now();
+              const botFirstMs = now();
               lastBotAudioAtMs = botFirstMs;
+              cancelGreet();
               aiTurnInProgress = true;
               modelAudioThisTurn = true;
               live.onModelActivity({ via: 'audio' });
@@ -1543,6 +1646,8 @@ export function createGeminiSession({
         callRecord.callSid = callSid;
         callRecord.connectedAt = new Date().toISOString();
         console.log(`[CALL ${callRecord.callId}] Twilio stream started (streamSid=${streamSid})`);
+        greetArmedAt = now();
+        live.noteConnect();
         maybeScheduleSpeakFirst();
       } else if (msg.event === 'media') {
         stats.mediaFramesIn++;
@@ -1550,7 +1655,7 @@ export function createGeminiSession({
         const pcm16kB64 = twilioMulaw8kToGeminiPcm16k(msg.media?.payload || '');
         if (!pcm16kB64) return;
         const pcmBuf = Buffer.from(pcm16kB64, 'base64');
-        live.onCallerEnergy(computePcm16Rms(pcmBuf));
+        onCallerFrame(pcmBuf);
         if (!geminiReady || toolCallInFlight) {
           if (pendingPcmFrames.length >= maxPendingFrames) {
             pendingPcmFrames.shift();

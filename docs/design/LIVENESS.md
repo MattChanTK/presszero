@@ -77,7 +77,7 @@ A check-in nudge that gets no model activity within `probeAckMs` is the same kin
 
 ### 4.4 Spoken check-in
 
-After audio was sent to Twilio and then `turnComplete`, in any phase except `hold`. Call `4234b3135d3a` greeted at 09:20:52 while the phase stayed `ivr`, so a human-only check-in never fired and the line sat quiet for 2.5 minutes. A bare `set_phase` or `ack` does not arm it. `hold` stays quiet.
+After audio was sent to Twilio and then `turnComplete`, in any phase except `hold`. Stream start also arms it, so a silent pickup is not stuck waiting for the bot to have spoken. `ack` does not count as speech and does not move that timer. A bare `set_phase` does not arm a new one. `hold` stays quiet.
 
 After `theirSilenceMs` (12000) with no caller speech, the bridge sends a hidden note. It says the other person has been quiet for about that many seconds, and tells the model to check in in its own short words, never repeating a prior check-in. Examples in the note: "you still with me?", "hello?", "did I lose you?". The note is not a line to read aloud. A spoken check-in, including one the model starts on its own, counts as a try and restarts the timer. After `stillThereMaxTries` (2), the bridge tells the model to say a brief goodbye and call `end_call`. That is a normal hangup, not `gemini_unrecoverable`. Both knobs live in `LIVENESS_DEFAULTS`. The note's seconds are `theirSilenceMs`, so a caller override stays in one place.
 
@@ -123,15 +123,15 @@ No wake on an idle drop. If `modelAudioThisTurn` is set (audio already sent to T
 
 Bracket-only output (`[On hold]`, `(silence)`) is not transcript and not resume text. If the first output-transcript delta of a turn starts with `[` or `(`, the bridge sends Twilio `clear` and drops the rest of that turn's audio. A few hundred milliseconds can already have played if audio beat the transcript.
 
-### 4.8 Barge-in, hardened
+### 4.8 Barge-in is ours
 
-Call `dcad8f81c437` cut the bot off on junk transcripts (`Aí`, `pick`, `Oi`, `baila`). `NO_INTERRUPTION` stopped that, and it also made the model deaf while it talked. On call `fe24dbe15245` Matthew said "orange banana apple" over the bot. The bot never heard it and never yielded.
+Server VAD kept cutting the story on "mhm". `automaticActivityDetection.disabled` is true. The client sends `activityStart` and `activityEnd`. Live API: those signals are allowed only when automatic detection is off, and `START_OF_ACTIVITY_INTERRUPTS` cuts the model at `activityStart`. Caller audio is always streamed live. It is not withheld.
 
-`activityHandling` is `START_OF_ACTIVITY_INTERRUPTS` again (Live API `ActivityHandling`, the default, set explicitly). A real start of speech cuts the model, and `serverContent.interrupted` sends Twilio `clear` so queued bot audio stops. Caller media alone does not clear. `clear` also stays for `send_dtmf` and a bracket-only turn. Hangup still waits for the goodbye.
+While the bot is quiet, speech opens `activityStart` immediately and `activityEnd` after `ACTIVITY_END_SILENCE_MS` (600). While the bot is audible, speech under `BARGE_SUSTAIN_MS` (1000) is a backchannel: no `activityStart`, no Twilio `clear`. At 1000ms it is a barge-in. Playback continues until output transcription hits `.` `!` or `?`, a Twilio mark at that chunk, or `BARGE_IN_MAX_GRACE_MS` (1500), whichever first. Then Twilio `clear` and `activityStart`. Audio from before `activityStart` is sent again once, because a manual-VAD turn is the audio after `activityStart`. If the caller stops and the burst was under `BARGE_MIN_CONTENT_MS` (1500), a hidden note tells the model to say "sorry, go ahead" and wait. Otherwise the prompt says continue from the exact place it stopped, and never restart.
 
-Start detection is less twitchy. `automaticActivityDetection.startOfSpeechSensitivity` is `START_SENSITIVITY_LOW` (detects the start of speech less often). `prefixPaddingMs` is 400. The API says a lower prefix is more sensitive and raises false positives; 400ms is the middle of 300–500, longer than a one-word echo and still inside a real phrase. The prefix is included in the turn, so the first syllable is kept. `endOfSpeechSensitivity` stays `END_SENSITIVITY_HIGH` and `silenceDurationMs` stays 450, so a caller turn still ends promptly. All of these live in `LIVE_ACTIVITY_DETECTION`.
+### 4.10 Greeting kick
 
-After an interrupt the prompt says: do not repeat the cut-off sentence. If you need to show you stopped, say a short "oh sorry, go ahead", then answer what they just said.
+Call `b90f5599a28e` went `human` at pickup, a probe `ack` counted as the model having answered, and the bot stayed silent for about 30s. `ack` is not speech. On stream start the bridge arms a check-in, and if nobody speaks for `GREET_KICK_MS` (2000) it sends "The call is connected. No one has spoken. Greet the other person now". Real caller speech or bot audio cancels that kick. `ack` does not.
 
 ### 4.9 goAway handover
 

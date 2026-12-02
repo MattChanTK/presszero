@@ -9,6 +9,8 @@ import {
   createGeminiSession,
   formatTranscriptForResume,
   isFarewellText,
+  BARGE_IN_MAX_GRACE_MS,
+  GREET_KICK_MS,
   GOAWAY_TIMELEFT_MARGIN_MS,
   GOAWAY_TURN_WAIT_MS,
   goAwayWaitMs,
@@ -131,17 +133,12 @@ for (const sample of [
   assert.equal(geminiWs.sent.length, 1, 'Expected setup message on open');
   const realtime = geminiWs.sent[0].setup?.realtimeInputConfig;
   assert.equal(LIVE_ACTIVITY_DETECTION.activityHandling, 'START_OF_ACTIVITY_INTERRUPTS');
-  assert.equal(LIVE_ACTIVITY_DETECTION.startOfSpeechSensitivity, 'START_SENSITIVITY_LOW');
-  assert.equal(LIVE_ACTIVITY_DETECTION.prefixPaddingMs, 400);
-  assert.equal(LIVE_ACTIVITY_DETECTION.endOfSpeechSensitivity, 'END_SENSITIVITY_HIGH');
-  assert.equal(LIVE_ACTIVITY_DETECTION.silenceDurationMs, 450);
+  assert.equal(LIVE_ACTIVITY_DETECTION.disabled, true);
+  assert.equal(BARGE_IN_MAX_GRACE_MS, 1500);
+  assert.equal(GREET_KICK_MS, 2000);
   assert.equal(realtime?.activityHandling, LIVE_ACTIVITY_DETECTION.activityHandling);
   assert.deepEqual(realtime?.automaticActivityDetection, {
-    disabled: LIVE_ACTIVITY_DETECTION.disabled,
-    prefixPaddingMs: LIVE_ACTIVITY_DETECTION.prefixPaddingMs,
-    silenceDurationMs: LIVE_ACTIVITY_DETECTION.silenceDurationMs,
-    endOfSpeechSensitivity: LIVE_ACTIVITY_DETECTION.endOfSpeechSensitivity,
-    startOfSpeechSensitivity: LIVE_ACTIVITY_DETECTION.startOfSpeechSensitivity,
+    disabled: true,
   });
 
   // Pure silence / noise / punctuation turns from 'them' must be ignored
@@ -344,7 +341,7 @@ for (const sample of [
 
   const greet = ws1.sent.filter((m) => m.clientContent);
   assert.equal(greet.length, 1);
-  assert.match(greet[0].clientContent.turns[0].parts[0].text, /Greet the person/);
+  assert.match(greet[0].clientContent.turns[0].parts[0].text, /Greet the other person now/);
 
   assert.equal(ws2.sent.filter((m) => m.clientContent).length, 0);
   ws2.receive({ setupComplete: {} });
@@ -1938,18 +1935,18 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   const prompt = ws1.sent[0].setup.systemInstruction.parts[0].text;
   const setup = ws1.sent[0].setup.realtimeInputConfig;
   assert.equal(setup.activityHandling, 'START_OF_ACTIVITY_INTERRUPTS');
-  assert.equal(setup.automaticActivityDetection.startOfSpeechSensitivity, 'START_SENSITIVITY_LOW');
-  assert.equal(setup.automaticActivityDetection.prefixPaddingMs, 400);
-  assert.equal(setup.automaticActivityDetection.endOfSpeechSensitivity, 'END_SENSITIVITY_HIGH');
-  assert.equal(setup.automaticActivityDetection.silenceDurationMs, 450);
-  assert.match(prompt, /oh sorry, go ahead/);
-  assert.match(prompt, /do not repeat the cut-off sentence/i);
+  assert.equal(setup.automaticActivityDetection.disabled, true);
+  assert.match(prompt, /sorry, go ahead/);
+  assert.match(prompt, /continue from the exact place you stopped/);
   assert.match(prompt, /did I lose you\?/);
   assert.match(prompt, /speaks English/);
   assert.match(prompt, /one continuous turn/);
   assert.match(prompt, /mhm/);
   assert.match(prompt, /Never say you asked or said something you did not/);
   assert.match(prompt, /After `end_call`, say nothing/);
+  assert.match(prompt, /Stopping a story/);
+  assert.match(prompt, /anything else, or should I let you go\?/);
+  assert.match(prompt, /Never restart/);
   assert.doesNotMatch(prompt, /keep hearing the other person while you talk/);
   assert.equal(ws1.sent[0].setup.generationConfig.speechConfig.languageCode, 'en-US');
   assert.deepEqual(ws1.sent[0].setup.inputAudioTranscription.languageCodes, ['en-US']);
@@ -1998,6 +1995,112 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   assert.deepEqual(geminiEs.sent[0].setup.inputAudioTranscription.languageCodes, ['es-MX']);
   assert.match(geminiEs.sent[0].setup.systemInstruction.parts[0].text, /speaks es-MX/);
   twilioEs.emit('close');
+}
+
+// 25. Manual barge-in and the connect greet. mhm does not clear. Sentence boundary clears at 0.8s. No boundary clears at 1.5s.
+{
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const quiet = Buffer.alloc(160, 0xff).toString('base64');
+
+  const boot = (callId) => {
+    let t = 0;
+    const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+    twilioWs.readyState = WebSocket.OPEN;
+    const sockets = [];
+    const callRecord = { callId, callSid: 'CA_VAD', goal: 'Tell a story', context: '', callerName: 'Alex', transcript: [], events: [], errors: [] };
+    createGeminiSession({
+      callRecord,
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      now: () => t,
+      createWebSocket: () => {
+        const ws = new MockWebSocket('wss://gemini.test');
+        sockets.push(ws);
+        return ws;
+      },
+    }).attachTwilio(twilioWs);
+    twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_VAD', callSid: 'CA_VAD' } });
+    const ws = sockets[0];
+    ws.open();
+    ws.receive({ setupComplete: {} });
+    const push = (payload, ms) => {
+      const steps = Math.max(1, Math.round(ms / 20));
+      for (let i = 0; i < steps; i++) {
+        t += 20;
+        twilioWs.receive({ event: 'media', media: { payload } });
+      }
+    };
+    const bot = () => {
+      ws.receive({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+        },
+      });
+    };
+    return { twilioWs, ws, callRecord, push, bot, at: () => t, set: (n) => { t = n; } };
+  };
+
+  const mhm = boot('vad-mhm');
+  mhm.bot();
+  mhm.push(loud, 400);
+  mhm.push(quiet, 700);
+  assert.equal(mhm.twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'mhm during bot audio does not clear');
+  assert.equal(mhm.ws.sent.filter((m) => m.realtimeInput?.activityStart).length, 0);
+  assert.ok(mhm.ws.sent.some((m) => m.realtimeInput?.audio), 'caller audio is still streamed');
+  mhm.twilioWs.emit('close');
+
+  const sentence = boot('vad-sentence');
+  sentence.bot();
+  sentence.push(loud, 1040);
+  assert.equal(sentence.twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'barge-in detected, grace still open');
+  sentence.push(quiet, 800);
+  assert.equal(sentence.twilioWs.sent.filter((m) => m.event === 'clear').length, 0, '0.8s with no sentence end does not clear');
+  sentence.ws.receive({ serverContent: { outputTranscription: { text: 'end.' } } });
+  assert.equal(sentence.twilioWs.sent.filter((m) => m.event === 'clear').length, 1, 'sentence end at 0.8s clears');
+  assert.ok(sentence.callRecord.events.some((e) => e.type === 'barge_clear' && e.reason === 'sentence'));
+  sentence.twilioWs.emit('close');
+
+  const cap = boot('vad-cap');
+  cap.bot();
+  cap.push(loud, 1040);
+  cap.push(loud, 1400);
+  assert.equal(cap.twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'under 1.5s does not clear');
+  cap.push(loud, 120);
+  assert.equal(cap.twilioWs.sent.filter((m) => m.event === 'clear').length, 1, 'no boundary clears at 1.5s');
+  assert.ok(cap.callRecord.events.some((e) => e.type === 'barge_clear' && e.reason === 'cap'));
+  cap.twilioWs.emit('close');
+
+  let gt = 0;
+  const gTwilio = new MockWebSocket('wss://twilio.test/stream');
+  gTwilio.readyState = WebSocket.OPEN;
+  let gWs = null;
+  createGeminiSession({
+    callRecord: { callId: 'greet-kick', goal: 'Hi', transcript: [], events: [], errors: [] },
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    now: () => gt,
+    createWebSocket: () => {
+      gWs = new MockWebSocket('wss://gemini.test');
+      return gWs;
+    },
+  }).attachTwilio(gTwilio);
+  gWs.open();
+  gWs.receive({ setupComplete: {} });
+  gTwilio.receive({ event: 'start', start: { streamSid: 'MZ_G', callSid: 'CA_G' } });
+  gWs.receive({ toolCall: { functionCalls: [{ id: 'a', name: 'ack', args: {} }] } });
+  gt = GREET_KICK_MS - 1;
+  gTwilio.receive({ event: 'media', media: { payload: quiet } });
+  assert.equal(gWs.sent.filter((m) => m.clientContent && /Greet the other person now/.test(m.clientContent.turns[0].parts[0].text)).length, 0);
+  gt = GREET_KICK_MS;
+  gTwilio.receive({ event: 'media', media: { payload: quiet } });
+  const kicks = gWs.sent.filter((m) => m.clientContent && /call is connected/i.test(m.clientContent.turns[0].parts[0].text));
+  assert.equal(kicks.length, 1, 'greet kick at 2s, ack did not count as speech');
+  gTwilio.emit('close');
 }
 
 console.log('All Gemini bridge tests passed!');

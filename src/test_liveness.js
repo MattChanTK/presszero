@@ -304,6 +304,32 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   assert.equal(isBracketOnlyText(''), false);
 }
 
+// Connect arms a check-in. ack is not speech and does not move that timer.
+{
+  const connected = harness();
+  connected.live.noteConnect();
+  let step = connected.jump(11999);
+  assert.equal(step.actions.length, 0);
+  step = connected.jump(1);
+  assert.equal(step.actions[0].type, 'check_in');
+
+  const masked = harness();
+  masked.live.noteConnect();
+  masked.live.requestPhase('human', 'model', { rearm: true });
+  assert.equal(masked.live.status(), 'gemini_owes');
+  masked.live.onModelActivity({ via: 'tool', tool: 'ack' });
+  assert.equal(masked.live.status(), 'they_owe', 'ack does not count as having spoken');
+  step = masked.jump(11999);
+  assert.equal(step.actions.filter((a) => a.type === 'check_in').length, 0);
+  step = masked.jump(1);
+  assert.equal(step.actions[0].type, 'check_in');
+
+  const held = harness();
+  held.live.requestPhase('hold', 'model');
+  held.live.noteConnect();
+  assert.equal(held.jump(12000).actions.filter((a) => a.type === 'check_in').length, 0);
+}
+
 assert.equal(LIVENESS_DEFAULTS.probeAfterMs, 5000);
 assert.equal(LIVENESS_DEFAULTS.theirSilenceMs, 12000);
 assert.equal(LIVENESS_DEFAULTS.stillThereMaxTries, 2);
