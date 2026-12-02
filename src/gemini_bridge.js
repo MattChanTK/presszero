@@ -166,6 +166,9 @@ export function createGeminiSession({
   let hangupMarkWaiting = null;
   let hangupMarkSeq = 0;
   let hangupFired = false;
+  // end_call's tool response can start another spoken turn. Do not mark an empty queue before that turn.
+  let hangupDeferMark = false;
+  let hangupPostToolAudio = false;
   let geminiWs = null;
   let pendingGeminiWs = null;
   // Sockets we have finished with. Later turnComplete / transcripts on them must not duplicate a flushed turn.
@@ -466,6 +469,8 @@ export function createGeminiSession({
   const fireHangup = () => {
     if (hangupFired || closed) return;
     hangupFired = true;
+    hangupDeferMark = false;
+    hangupPostToolAudio = false;
     clearHangupWait();
     if (onHangupRequested) onHangupRequested(callSid);
   };
@@ -474,6 +479,8 @@ export function createGeminiSession({
     if (!hangupPending || hangupFired) return;
     clearHangupWait();
     hangupPending = false;
+    hangupDeferMark = false;
+    hangupPostToolAudio = false;
     callRecord.events.push({
       time: new Date().toISOString(),
       type: 'hangup_cancelled',
@@ -508,6 +515,21 @@ export function createGeminiSession({
     notifyUpdate();
   };
 
+  // A clear drops queued audio. Twilio still echoes the mark that was waiting on it, which would hang up early.
+  const invalidatePlaybackMarks = () => {
+    if (hangupIdleTimer) clearTimeout(hangupIdleTimer);
+    if (hangupPadTimer) clearTimeout(hangupPadTimer);
+    hangupIdleTimer = null;
+    hangupPadTimer = null;
+    hangupMarkWaiting = null;
+  };
+
+  const sendTwilioClear = () => {
+    if (!streamSid) return;
+    invalidatePlaybackMarks();
+    sendToTwilio({ event: 'clear', streamSid });
+  };
+
   const schedulePlaybackMark = () => {
     if (!hangupPending || hangupFired || closed) return;
     if (hangupIdleTimer) clearTimeout(hangupIdleTimer);
@@ -516,11 +538,19 @@ export function createGeminiSession({
       hangupPadTimer = null;
     }
     hangupMarkWaiting = null;
+    // Post-tool goodbye has not finished. Audio here only records that it started.
+    if (hangupDeferMark) return;
     if (hangupAudioIdleMs <= 0) {
       armPlaybackMark();
     } else {
       hangupIdleTimer = armTimer(armPlaybackMark, hangupAudioIdleMs);
     }
+  };
+
+  const releaseHangupMarkHold = () => {
+    if (!hangupDeferMark || !hangupPostToolAudio || hangupFired || closed) return;
+    hangupDeferMark = false;
+    schedulePlaybackMark();
   };
 
   const onPlaybackMark = (name) => {
@@ -573,7 +603,25 @@ export function createGeminiSession({
         fireHangup();
       }, hangupPlaybackMaxMs);
     }
+    // 'Ending call now.' can make Gemini speak again, often 2.5–3.5s later. A mark before that
+    // turnComplete covers an empty queue, Twilio echoes it at once, and the goodbye is cut.
+    if (source === 'end_call') {
+      hangupDeferMark = true;
+      hangupPostToolAudio = false;
+      invalidatePlaybackMarks();
+      return;
+    }
+    if (hangupDeferMark) return;
     schedulePlaybackMark();
+  };
+
+  const noteAbnormalGeminiClose = (code, reasonStr) => {
+    if (code === 1000) return;
+    callRecord.errors.push({
+      time: new Date().toISOString(),
+      source: 'gemini',
+      message: `Gemini WS closed (${code}${reasonStr ? ` ${reasonStr}` : ''})`,
+    });
   };
 
   // Twilio stays up across cleanup(). Call this before cleanup when Gemini cannot be brought back.
@@ -831,10 +879,9 @@ export function createGeminiSession({
         }
         if (sc.interrupted) {
           cancelHangup('interrupted');
-          // User/rep interrupted the AI — immediately clear Twilio's outbound audio queue
-          if (streamSid) {
-            sendToTwilio({ event: 'clear', streamSid });
-          }
+          // User/rep interrupted the AI — immediately clear Twilio's outbound audio queue.
+          // Cancel first so a mark Twilio echoes for the cleared buffer cannot hang up.
+          sendTwilioClear();
           flushTurn();
         }
 
@@ -869,6 +916,7 @@ export function createGeminiSession({
               lastBotAudioAtMs = botFirstMs;
               aiTurnInProgress = true;
               recordTurnLatency(explicitCallerEndAtMs ?? lastCallerInputAtMs, botFirstMs);
+              if (hangupPending && hangupDeferMark) hangupPostToolAudio = true;
               // Later goodbye audio invalidates a mark already sent for the previous tail.
               if (hangupPending) schedulePlaybackMark();
             }
@@ -877,6 +925,7 @@ export function createGeminiSession({
 
         if (sc.turnComplete) {
           flushTurn();
+          releaseHangupMarkHold();
         }
       }
 
@@ -894,12 +943,14 @@ export function createGeminiSession({
               callRecord.events.push({ time: new Date().toISOString(), type: 'dtmf', digits });
               notifyUpdate();
               if (streamSid && digits) {
-                // Clear any queued AI speech, then stream in-band DTMF tones
-                sendToTwilio({ event: 'clear', streamSid });
+                // Clear any queued AI speech, then stream in-band DTMF tones.
+                // Ignore the mark echo Twilio sends for audio this clear discarded.
+                sendTwilioClear();
                 const chunks = synthesizeDtmfMulawChunks(digits);
                 for (const payload of chunks) {
                   sendToTwilio({ event: 'media', streamSid, media: { payload } });
                 }
+                if (hangupPending && !hangupDeferMark) schedulePlaybackMark();
               }
               responses.push({
                 id: fn.id,
@@ -963,6 +1014,7 @@ export function createGeminiSession({
       if (replaceOnReady && ws === pendingGeminiWs) {
         pendingGeminiWs = null;
         reconnecting = false;
+        noteAbnormalGeminiClose(code, reasonStr);
         callRecord.events.push({
           time: new Date().toISOString(),
           type: 'gemini_ws_close',
@@ -970,6 +1022,7 @@ export function createGeminiSession({
           reason: reasonStr,
           recovery: 'standby_aborted',
         });
+        notifyUpdate();
         return;
       }
       // Replaced, watchdog-retired, or already torn down. Do not flush that socket's successor.
@@ -978,6 +1031,8 @@ export function createGeminiSession({
       // Partial turn must hit the transcript before resume context or the hangup decision.
       noteCallerNoticedDrop();
       flushTurn();
+      // No further model audio is coming. Mark whatever post-tool goodbye already reached Twilio.
+      if (hangupDeferMark && hangupPostToolAudio) releaseHangupMarkHold();
       if (geminiWs === ws) geminiWs = null;
       if (closed) return;
       geminiReady = false;
@@ -993,6 +1048,7 @@ export function createGeminiSession({
           ? 'fresh'
           : 'resume';
 
+      noteAbnormalGeminiClose(code, reasonStr);
       callRecord.events.push({
         time: new Date().toISOString(),
         type: 'gemini_ws_close',

@@ -89,6 +89,13 @@ export function saveCallLog(callRecord) {
     }
   }
 
+  if (Array.isArray(callRecord.errors) && callRecord.errors.length > 0) {
+    lines.push('', '## Errors', '');
+    for (const err of callRecord.errors) {
+      lines.push(`- \`${err.time || ''}\` — ${err.source || 'error'}: ${err.message}`);
+    }
+  }
+
   writeFileAtomic(mdPath, lines.join('\n') + '\n');
   return { jsonPath, mdPath };
 }
