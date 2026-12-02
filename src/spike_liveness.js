@@ -4,8 +4,8 @@
  *
  *   node src/spike_liveness.js
  *
- * Reads GEMINI_API_KEY from .env. Optional GEMINI_LIVE_MODEL (default src/config.js,
- * currently gemini-3.8-live) and GEMINI_VOICE. Answers S1-S5 in docs/design/LIVENESS.md.
+ * Reads GEMINI_API_KEY from .env. Model is GEMINI_LIVE_MODEL, else DEFAULT_GEMINI_LIVE_MODEL
+ * in src/config.js (same fallback as src/call.js). Answers S1-S5 in docs/design/LIVENESS.md.
  * Costs a few cents of Gemini. Prints a report. Does not print the key.
  */
 import dotenv from 'dotenv';

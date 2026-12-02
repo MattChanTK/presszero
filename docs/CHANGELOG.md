@@ -2,6 +2,9 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-02 Spike uses the call model
+- `DEFAULT_GEMINI_LIVE_MODEL` in `src/config.js` is `gemini-2.5-flash-native-audio-latest`. `src/call.js`, `src/server.js`, and `src/spike_liveness.js` share that constant. `GEMINI_LIVE_MODEL` overrides it for a call and for the spike.
+
 ## 2026-12-02 Probe liveness replaces the deaf watchdog
 - Air Canada call `c4876334e6b6` died on hold. The deaf watchdog fired 9 times in 4 minutes while the socket was open and Gemini was correctly quiet. After 8 reconnects `MAX_TOTAL_RECONNECTS` hung up (`gemini_unrecoverable`). Each fresh session was forced to speak, so the bot said `[On hold]` seven times and apologised once.
 - One model-activity signal (audio forwarded to Twilio, output transcript, any tool including `ack` / `send_dtmf` / `set_phase`, or a server turn signal) clears a single reply-owed timer. A hidden `ack` probe runs only after the caller finishes a turn. No answer closes the socket and opens a fresh one. `hold` turns probes and check-ins off. A finished speech turn in hold gets one hidden phase check. In `human`, two spoken "are you still there?" nudges, then a polite `end_call`.

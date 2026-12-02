@@ -197,7 +197,7 @@ for (const sample of [
 
   // Gemini opens and completes setup BEFORE Twilio even attaches
   geminiWs.open();
-  assert.equal(geminiWs.sent[0].setup?.generationConfig?.thinkingConfig, undefined);
+  assert.equal(geminiWs.sent[0].setup?.generationConfig?.thinkingConfig?.thinkingBudget, -1);
 
   // Attach Twilio; send 2 frames before setupComplete, then setupComplete, then 5 frames for 100ms batch
   session.attachTwilio(twilioWs);
@@ -1603,7 +1603,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   const session = createGeminiSession({
     callRecord: { callId: 'g38', goal: 'Test', transcript: [], events: [], errors: [] },
     apiKey: 'test-key',
-    model: DEFAULT_GEMINI_LIVE_MODEL,
+    model: 'gemini-3.8-live',
     voice: 'Charon',
     deafWatchdogMs: 0,
     createWebSocket: (url) => {
@@ -1613,17 +1613,18 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   });
   session.attachTwilio(twilioWs);
   geminiWs.open();
-  assert.equal(geminiWs.sent[0].setup.model, `models/${DEFAULT_GEMINI_LIVE_MODEL}`);
+  assert.equal(geminiWs.sent[0].setup.model, 'models/gemini-3.8-live');
   assert.equal(geminiWs.sent[0].setup.generationConfig.thinkingConfig, undefined);
   twilioWs.emit('close');
 
+  assert.equal(DEFAULT_GEMINI_LIVE_MODEL, 'gemini-2.5-flash-native-audio-latest');
   const twilio25 = new MockWebSocket('wss://twilio.test/stream');
   twilio25.readyState = WebSocket.OPEN;
   let gemini25 = null;
   const session25 = createGeminiSession({
     callRecord: { callId: 'g25', goal: 'Test', transcript: [], events: [], errors: [] },
     apiKey: 'test-key',
-    model: 'gemini-2.5-flash-native-audio-latest',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
     voice: 'Charon',
     deafWatchdogMs: 0,
     createWebSocket: (url) => {
@@ -1633,7 +1634,7 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   });
   session25.attachTwilio(twilio25);
   gemini25.open();
-  assert.equal(gemini25.sent[0].setup.model, 'models/gemini-2.5-flash-native-audio-latest');
+  assert.equal(gemini25.sent[0].setup.model, `models/${DEFAULT_GEMINI_LIVE_MODEL}`);
   assert.equal(gemini25.sent[0].setup.generationConfig.thinkingConfig.thinkingBudget, -1);
   twilio25.emit('close');
 }

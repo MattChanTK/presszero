@@ -41,7 +41,7 @@ Options:
   --context-file <path> File containing reference facts (only shared if asked)
   --caller-name <name>  Name the AI is calling on behalf of (default: env CALLER_NAME or "the caller")
   --voice <name>        Gemini Live voice (default: env GEMINI_VOICE or Charon)
-  --model <name>        Gemini Live model (default: env GEMINI_LIVE_MODEL)
+  --model <name>        Gemini Live model (default: ${DEFAULT_GEMINI_LIVE_MODEL})
   --max-minutes <num>   Safety hangup timeout in minutes (default: 30)
   --public-url <url>    Override PUBLIC_URL (skips auto cloudflared tunnel)
   --dry-run             Validate config and print system prompt without calling
