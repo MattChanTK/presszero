@@ -355,10 +355,14 @@ export function buildThinkingConfig(model, thinkingBudget, thinkingLevel = '') {
  *   hard-blocked value. Blind DTMF / local TTS audio goes through `playLineAudio` only.
  * @param {string | ((info: {resumeTranscript: string, phase: string, resuming: boolean}) => string)} [opts.systemInstruction]
  *   Replaces the built-in prompt. The caller strips secrets first. A function is called on
- *   every connect, so a reconnect can carry the conversation so far.
+ *   every connect, so a reconnect can carry the conversation so far. `phase` is always the
+ *   live phase. A function that throws or returns no text is reported as an `error` event
+ *   (source `app`) and the built-in prompt is used for that connect.
  * @param {boolean} [opts.silenceCheckIns] Default true (CLI): after the other side stays quiet the
  *   model checks in, then says goodbye and ends the call. `false`: the caller owns silence and
- *   end of call; reply-owed probes still run.
+ *   end of call; reply-owed probes still run. The farewell fallback still calls
+ *   `onHangupRequested` when the model says goodbye: an app that owns end of call treats that
+ *   as advice.
  * @param {boolean} [opts.logTranscripts] Default true (CLI): print each final transcript line and
  *   speaker name to the console. `false`: spoken words stay out of the console.
  * @param {Record<string, string>} [opts.promptFields] Non-blocked facts added to the built-in prompt.
@@ -823,17 +827,35 @@ export function createGeminiSession({
     });
   };
 
-  /** The embedding app's own prompt, or '' to use the built-in one. */
+  /**
+   * The embedding app's own prompt, or '' to use the built-in one. This runs inside the
+   * socket open handler, so a prompt function that throws or returns nothing must not
+   * become an uncaught exception: the error is reported and the built-in prompt is used.
+   */
   const customSystemInstruction = (info) => {
-    if (typeof systemInstruction === 'function') {
-      const text = systemInstruction(info);
-      if (typeof text !== 'string' || !text) throw new Error('systemInstruction() must return a non-empty string');
-      return text;
+    if (typeof systemInstruction !== 'function') {
+      return typeof systemInstruction === 'string' ? systemInstruction : '';
     }
-    return typeof systemInstruction === 'string' ? systemInstruction : '';
+    let text = '';
+    try {
+      text = systemInstruction(info);
+    } catch {
+      text = '';
+    }
+    if (typeof text === 'string' && text) return text;
+    const message = 'systemInstruction() failed or returned no text; using the built-in prompt';
+    console.error(`[CALL ${callRecord.callId}] ${message}`);
+    callRecord.errors.push({ time: new Date().toISOString(), source: 'app', message });
+    emitEvent({ type: 'error', source: 'app', message, code: null });
+    return '';
   };
 
-  /** App note to the model, not caller speech. False when the session cannot take it now. */
+  /**
+   * App note to the model, not caller speech. False when the session cannot take it now.
+   * The text goes into the model's context: the app must never put a hard-blocked field,
+   * a blind DTMF value or a local TTS value in it. It is sent at once, even mid-turn or
+   * with a tool call open, because app notes are time-critical; it can cut the model off.
+   */
   const sendAppHiddenTurn = (text) => {
     if (closed || !geminiReady || typeof text !== 'string' || !text) return false;
     sendHiddenTurn(text);
@@ -1770,7 +1792,7 @@ export function createGeminiSession({
             parts: [
               {
                 text:
-                  customSystemInstruction({ resumeTranscript, phase: resuming ? live.phase() : '', resuming }) ||
+                  customSystemInstruction({ resumeTranscript, phase: live.phase(), resuming }) ||
                   buildSystemPrompt({
                         goal: callRecord.goal,
                         context: sessionContext,
