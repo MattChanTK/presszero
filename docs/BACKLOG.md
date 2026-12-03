@@ -7,5 +7,4 @@ Unbuilt work in priority order (the owner reviews the order). Each item's detail
 | Code | Item | Owner | Impact | Effort |
 |---|---|---|---|---|
 | [APP-001](backlog/APP/APP-001.md) | Dual-transport local audio (BlackHole / PulseAudio + callback) | — | High | M |
-| [APP-002](backlog/APP/APP-002.md) | Live call transfer with whisper (`HANDOFF_TO_NUMBER`) | — | High | S |
 | [APP-003](backlog/APP/APP-003.md) | Warm standby / shadow-listener Gemini Live socket for instant failover | — | Medium | M |
