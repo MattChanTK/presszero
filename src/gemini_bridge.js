@@ -2213,11 +2213,8 @@ export function createGeminiSession({
             for (const row of responses) logToolReply(row);
           }
           // Never after a hangup: "reply now" would contradict "do not speak again".
-          const endingCall =
-            hangupPending ||
-            hangupAwaitingGoodbye ||
-            hangupCloseAudioAfterTurn ||
-            msg.toolCall.functionCalls.some((fn) => fn.name === 'end_call');
+          // The flags only; an end_call the app refused did not end the call.
+          const endingCall = hangupPending || hangupAwaitingGoodbye || hangupCloseAudioAfterTurn;
           if (replyNowAfterTools && !endingCall) {
             callRecord.events.push({ time: new Date().toISOString(), type: 'reply_now_note' });
             sendHiddenTurn(REPLY_NOW_TEXT);

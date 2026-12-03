@@ -151,6 +151,7 @@ assert.throws(
 // set_phase human right after a person spoke sends a reply-now note; otherwise nothing.
 {
   const record0 = record();
+  let refuseEnd = false;
   const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
   const quiet = Buffer.alloc(160, 0xff).toString('base64');
   let t = 0;
@@ -165,6 +166,7 @@ assert.throws(
     speakFirstDelayMs: 60000,
     bargeIn: false,
     now: () => t,
+    onToolCall: ({ name }) => (name === 'end_call' && refuseEnd ? { response: { error: 'not now' } } : undefined),
     createWebSocket: () => {
       ws = new MockWS();
       return ws;
@@ -217,6 +219,22 @@ assert.throws(
   ws.receive({ serverContent: { turnComplete: true } });
   assert.deepEqual(record0.events.filter((event) => event.type === 'model_turn').map((event) => event.spoken), [false]);
 
+  // An end_call the app refused does not end the call: the note still goes.
+  refuseEnd = true;
+  ws.receive({ toolCall: { functionCalls: [{ id: 'ph3b', name: 'set_phase', args: { phase: 'ivr' } }] } });
+  push(loud, 600);
+  push(quiet, 1500);
+  ws.receive({
+    toolCall: {
+      functionCalls: [
+        { id: 'ph3c', name: 'set_phase', args: { phase: 'human' } },
+        { id: 'end3c', name: 'end_call', args: { reason: 'done', summary: 'x' } },
+      ],
+    },
+  });
+  assert.equal(replyNotes(), 3, 'a refused end_call does not block the note');
+  refuseEnd = false;
+
   // set_phase human and end_call in one batch: no "reply now" after "do not speak again".
   ws.receive({ toolCall: { functionCalls: [{ id: 'ph4', name: 'set_phase', args: { phase: 'ivr' } }] } });
   push(loud, 600);
@@ -229,7 +247,7 @@ assert.throws(
       ],
     },
   });
-  assert.equal(replyNotes(), 2, 'no reply-now note when the batch ends the call');
+  assert.equal(replyNotes(), 3, 'no reply-now note when the batch ends the call');
   session.close();
 }
 
