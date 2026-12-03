@@ -256,8 +256,8 @@ export function computePcm16Rms(pcmBuf) {
 /**
  * Rules the engine depends on: it mutes stage directions, treats backchannels as keep-going,
  * reads `set_phase` and answers hidden notes with `ack`. The built-in prompt has them all, and
- * an app's own `systemInstruction` gets any it leaves out appended (see withEngineRules), so an
- * engine fix reaches every app with the pin bump alone.
+ * an app's own `systemInstruction` gets them all appended (see withEngineRules), so an engine
+ * fix reaches every app with the pin bump alone.
  */
 export const ENGINE_PHONE_RULES = Object.freeze({
   STAGE_DIRECTIONS:
@@ -275,16 +275,15 @@ export const ENGINE_PHONE_RULES = Object.freeze({
 const ENGINE_RULES_HEADING = '## Engine Rules';
 
 /**
- * An app prompt plus any ENGINE_PHONE_RULES line it does not already hold word for word.
- * Lines the app kept are not repeated; a prompt that holds them all comes back unchanged.
+ * An app prompt with the full ENGINE_PHONE_RULES block appended: the engine owns the end of
+ * the prompt. Always the whole block, never a substring check, so a reworded rule can't sit
+ * next to an app's stale copy. Apps should not copy these lines.
  * @param {string} text
  * @returns {string}
  */
 export function withEngineRules(text) {
-  const prompt = String(text || '');
-  const missing = Object.values(ENGINE_PHONE_RULES).filter((rule) => !prompt.includes(rule));
-  if (missing.length === 0) return prompt;
-  return `${prompt.replace(/\s+$/, '')}\n\n${ENGINE_RULES_HEADING}\n${missing.join('\n')}`;
+  const prompt = String(text || '').replace(/\s+$/, '');
+  return `${prompt}\n\n${ENGINE_RULES_HEADING}\n${Object.values(ENGINE_PHONE_RULES).join('\n')}`;
 }
 
 /**

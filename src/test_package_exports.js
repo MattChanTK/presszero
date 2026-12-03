@@ -33,15 +33,9 @@ assert.match(ENGINE_PHONE_RULES.SET_PHASE, /`set_phase`/);
 assert.match(ENGINE_PHONE_RULES.HIDDEN_NOTES, /`ack`/);
 assert.equal(Object.isFrozen(ENGINE_PHONE_RULES), true);
 {
-  // An app prompt gets only the rules it left out, once.
+  // The engine owns the end of the prompt: the full block, always, after the app's text.
   const rules = Object.values(ENGINE_PHONE_RULES);
-  const full = `APP\n${rules.join('\n')}`;
-  assert.equal(withEngineRules(full), full, 'nothing added when every rule is there');
-  const partial = withEngineRules(`APP\n${ENGINE_PHONE_RULES.BACKCHANNEL}\n`);
-  assert.equal(partial.split(ENGINE_PHONE_RULES.BACKCHANNEL).length, 2, 'a kept rule is not repeated');
-  assert.match(partial, /^APP\n.*\n\n## Engine Rules\n/);
-  for (const rule of rules) assert.ok(partial.includes(rule));
-  assert.equal(withEngineRules(withEngineRules('APP')), withEngineRules('APP'), 'idempotent');
+  assert.equal(withEngineRules('APP\n'), `APP\n\n## Engine Rules\n${rules.join('\n')}`);
 }
 {
   const builtIn = buildFromRoot({ goal: 'x', context: '', callerName: 'Alex' });
