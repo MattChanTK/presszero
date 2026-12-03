@@ -78,60 +78,46 @@ export function isBracketOnlyText(text) {
   return stripped.replace(/[\s.,!?…\-–—_~*]+/g, '').length === 0;
 }
 
-// Words an automated menu or recording says and a person rarely does. One hit keeps the
-// call in ivr. Conversational IVRs ("tell me in a few words") are listed on purpose.
-const MENU_TEXT_PATTERN = new RegExp(
-  [
-    '\\bpress(ing)?\\s+(\\d|one|two|three|four|five|six|seven|eight|nine|zero|star|pound|the)\\b',
-    '\\bfor\\s+[^.,;?!]{1,40},?\\s+(press|say|dial)\\b',
-    '\\bsay\\s+["“\']?\\w+["”\']?\\s*(,|or)\\s',
-    '\\b(main menu|menu options?|extension|pound key|star key|keypad|touch-?tone)\\b',
-    '\\b(virtual|automated|digital) (assistant|agent|system)\\b',
-    '\\bin (just )?a few words\\b',
-    '\\b(this|your) call (may|will) be (recorded|monitored)\\b',
-    '\\byour call is important\\b',
-    "\\bi (didn't|did not) (get|catch|understand) that\\b",
-    '\\bplease (stay on the line|hold)\\b',
-  ].join('|'),
-  'i'
-);
-
-/** True when a turn sounds like an automated menu or recording, not a person. */
-export function looksLikeMenuText(text) {
-  return MENU_TEXT_PATTERN.test(String(text || ''));
-}
+/**
+ * Hidden note: the engine asks, the model decides. Sent when a call is still in ivr after a
+ * few back-and-forths. A person or an AI agent you talk with in full sentences is `human`;
+ * a menu, recording or keyword system is `ivr`.
+ */
+export const PHASE_ASK_TEXT =
+  'Hidden note, not from the caller. Do not mention it. You are still in phase ivr after several back-and-forths. ' +
+  'Decide from what you heard: if you are talking with a live person, or with an AI agent that holds a normal conversation, ' +
+  'call `set_phase` with `human`. If it is an automated menu, a recording, or a system that wants keypresses or keywords, ' +
+  'call `set_phase` with `ivr`. Then, if they are waiting for your reply, answer them.';
 
 /**
- * Moves a call out of ivr when the model never calls `set_phase('human')`. Feed it each
- * finished transcript turn. After `exchanges` back-and-forths (an AI turn answered by a
- * turn with no menu words) while in ivr, `onTurn` returns true once: switch to human.
- * A menu-like turn starts the count again.
+ * Decides when to ask the model about the phase, never the phase itself. Feed it each
+ * finished transcript turn. In ivr, after `exchanges` back-and-forths (a real AI turn
+ * answered by the other side) with no phase change, `onTurn` returns true: send
+ * PHASE_ASK_TEXT. Each ask doubles the wait for the next one, so a long menu is not
+ * asked about every few turns. Leaving ivr starts over.
  */
-export function createAutoHumanTracker({ exchanges = 2 } = {}) {
+export function createPhaseAskTracker({ exchanges = 2 } = {}) {
   let count = 0;
+  let needed = exchanges;
   let aiSpokeLast = false;
   return {
     onTurn(speaker, text, phase) {
       if (phase !== 'ivr') {
         count = 0;
+        needed = exchanges;
         aiSpokeLast = false;
         return false;
       }
       if (speaker === 'ai') {
-        if (!isBracketOnlyText(text) && String(text || '').trim()) aiSpokeLast = true;
+        if (String(text || '').trim() && !isBracketOnlyText(text)) aiSpokeLast = true;
         return false;
       }
-      if (speaker !== 'them') return false;
-      if (looksLikeMenuText(text)) {
-        count = 0;
-        aiSpokeLast = false;
-        return false;
-      }
-      if (!aiSpokeLast) return false;
+      if (speaker !== 'them' || !aiSpokeLast) return false;
       aiSpokeLast = false;
       count += 1;
-      if (count < exchanges) return false;
+      if (count < needed) return false;
       count = 0;
+      needed *= 2;
       return true;
     },
   };

@@ -9,6 +9,7 @@ import {
   scrubSecretText,
 } from './gemini_bridge.js';
 import { DEFAULT_GEMINI_LIVE_MODEL } from './config.js';
+import { PHASE_ASK_TEXT } from './liveness.js';
 
 const secret = 'abc123secret';
 const keyUrl = `wss://example.test/ws?key=${secret}`;
@@ -830,12 +831,11 @@ for (const broken of [() => '', () => { throw new Error('boom'); }]) {
   }
 }
 
-// The model never calls set_phase('human'), but a person talks back and forth: the engine moves to human.
-// Menu words keep ivr. autoHumanExchanges: 0 turns it off.
-for (const [label, options, theirLines, expected] of [
-  ['person', {}, ['Hi, how can I help?', 'Sure, what dates?'], 'human'],
-  ['menu', {}, ['For flights, press 1.', 'Sorry, I didn\'t get that. Press 1 for flights.'], 'ivr'],
-  ['off', { autoHumanExchanges: 0 }, ['Hi, how can I help?', 'Sure, what dates?'], 'ivr'],
+// The model never calls set_phase('human'): after two back-and-forths in ivr the engine asks it
+// (hidden note) and the model decides. phaseAskExchanges: 0 never asks.
+for (const [label, options, asks] of [
+  ['default', {}, 1],
+  ['off', { phaseAskExchanges: 0 }, 0],
 ]) {
   let ws = null;
   const callRecord = record();
@@ -859,14 +859,15 @@ for (const [label, options, theirLines, expected] of [
     session.start({ streamSid: 'local' });
     ws.open();
     ws.receive({ setupComplete: {} });
-    for (const line of theirLines) {
+    for (const line of ['Hi, how can I help?', 'Sure, what dates?']) {
       ws.receive({ serverContent: { outputTranscription: { text: 'I am calling to book a flight.' }, turnComplete: true } });
       ws.receive({ serverContent: { inputTranscription: { text: line }, turnComplete: true } });
     }
     ws.receive({ serverContent: { outputTranscription: { text: 'Thanks.' }, turnComplete: true } });
-    assert.equal(session.phase(), expected, label);
-    const autoChange = callRecord.events.some((event) => event.type === 'phase_change' && event.source === 'auto' && event.to === 'human');
-    assert.equal(autoChange, expected === 'human', `${label}: phase change logged as auto`);
+    const sentAsks = ws.sent.filter((m) => m.clientContent?.turns?.[0]?.parts?.[0]?.text === PHASE_ASK_TEXT).length;
+    assert.equal(sentAsks, asks, `${label}: hidden phase ask sent`);
+    assert.equal(callRecord.events.filter((e) => e.type === 'phase_ask').length, asks, `${label}: ask logged`);
+    assert.equal(session.phase(), 'ivr', `${label}: the engine never sets the phase itself`);
     session.close();
   } finally {
     console.log = realLog;
