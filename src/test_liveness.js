@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import {
   CHECK_IN_TEXT,
   checkInNote,
+  createAutoHumanTracker,
   createLiveness,
   END_POLITELY_TEXT,
   isBracketOnlyText,
   LIVENESS_DEFAULTS,
+  looksLikeMenuText,
   PROBE_PHASE_TEXT,
   PROBE_REPLY_TEXT,
 } from './liveness.js';
@@ -302,6 +304,54 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   assert.equal(isBracketOnlyText('Hello [note]'), false);
   assert.equal(isBracketOnlyText('[On hold] hello'), false);
   assert.equal(isBracketOnlyText(''), false);
+  // 2026-12-03 call: the model said "<no speech>{pause}" aloud.
+  assert.equal(isBracketOnlyText('<no speech>{pause}'), true);
+  assert.equal(isBracketOnlyText('{pause}'), true);
+  assert.equal(isBracketOnlyText('<no speech> sure, go ahead'), false);
+}
+
+// 11b. Menu words keep ivr; a person who talks back and forth does not.
+{
+  for (const menu of [
+    'For billing, press 2.',
+    'Press one for reservations.',
+    'Say "agent", or press 0.',
+    'Please tell me in a few words why you are calling.',
+    "I'm the virtual assistant. How can I help?",
+    'This call may be recorded for quality.',
+    "Sorry, I didn't get that.",
+    'Please hold while I transfer you.',
+  ]) assert.equal(looksLikeMenuText(menu), true, menu);
+  for (const person of [
+    'Hi, this is Dana, how can I help you today?',
+    'Sure, what is the confirmation number?',
+    'Can you say that again?',
+    'For what date?',
+    'Okay, one moment, let me look that up.',
+  ]) assert.equal(looksLikeMenuText(person), false, person);
+
+  const tracker = createAutoHumanTracker({ exchanges: 2 });
+  assert.equal(tracker.onTurn('them', 'Hi, how can I help?', 'ivr'), false, 'no AI turn yet');
+  assert.equal(tracker.onTurn('ai', 'Hi, I am calling to book a flight.', 'ivr'), false);
+  assert.equal(tracker.onTurn('them', 'Sure, where to?', 'ivr'), false, 'one exchange is not enough');
+  assert.equal(tracker.onTurn('ai', '<no speech>', 'ivr'), false, 'stage directions are not an AI turn');
+  assert.equal(tracker.onTurn('them', 'Hello?', 'ivr'), false);
+  assert.equal(tracker.onTurn('ai', 'Japan, please.', 'ivr'), false);
+  assert.equal(tracker.onTurn('them', 'Okay, what dates?', 'ivr'), true, 'second exchange switches to human');
+
+  const menuCall = createAutoHumanTracker({ exchanges: 2 });
+  menuCall.onTurn('ai', 'Reservations.', 'ivr');
+  menuCall.onTurn('them', 'Okay.', 'ivr');
+  menuCall.onTurn('ai', 'Agent.', 'ivr');
+  assert.equal(menuCall.onTurn('them', "Sorry, I didn't get that. For flights, press 1.", 'ivr'), false, 'menu words restart the count');
+  menuCall.onTurn('ai', 'Agent.', 'ivr');
+  assert.equal(menuCall.onTurn('them', 'Got it.', 'ivr'), false, 'count started over');
+
+  const human = createAutoHumanTracker({ exchanges: 2 });
+  for (let i = 0; i < 3; i++) {
+    human.onTurn('ai', 'Hello.', 'human');
+    assert.equal(human.onTurn('them', 'Hi.', 'human'), false, 'only acts in ivr');
+  }
 }
 
 // Connect arms a check-in. ack is not speech and does not move that timer.

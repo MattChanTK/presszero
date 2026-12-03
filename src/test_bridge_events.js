@@ -830,4 +830,47 @@ for (const broken of [() => '', () => { throw new Error('boom'); }]) {
   }
 }
 
+// The model never calls set_phase('human'), but a person talks back and forth: the engine moves to human.
+// Menu words keep ivr. autoHumanExchanges: 0 turns it off.
+for (const [label, options, theirLines, expected] of [
+  ['person', {}, ['Hi, how can I help?', 'Sure, what dates?'], 'human'],
+  ['menu', {}, ['For flights, press 1.', 'Sorry, I didn\'t get that. Press 1 for flights.'], 'ivr'],
+  ['off', { autoHumanExchanges: 0 }, ['Hi, how can I help?', 'Sure, what dates?'], 'ivr'],
+]) {
+  let ws = null;
+  const callRecord = record();
+  const realLog = console.log;
+  console.log = () => {};
+  try {
+    const session = createGeminiBridge({
+      callRecord,
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      logTranscripts: false,
+      transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+      createWebSocket: () => {
+        ws = new MockWS();
+        return ws;
+      },
+      ...options,
+    });
+    session.start({ streamSid: 'local' });
+    ws.open();
+    ws.receive({ setupComplete: {} });
+    for (const line of theirLines) {
+      ws.receive({ serverContent: { outputTranscription: { text: 'I am calling to book a flight.' }, turnComplete: true } });
+      ws.receive({ serverContent: { inputTranscription: { text: line }, turnComplete: true } });
+    }
+    ws.receive({ serverContent: { outputTranscription: { text: 'Thanks.' }, turnComplete: true } });
+    assert.equal(session.phase(), expected, label);
+    const autoChange = callRecord.events.some((event) => event.type === 'phase_change' && event.source === 'auto' && event.to === 'human');
+    assert.equal(autoChange, expected === 'human', `${label}: phase change logged as auto`);
+    session.close();
+  } finally {
+    console.log = realLog;
+  }
+}
+
 console.log('Bridge events and barge-in off passed.');

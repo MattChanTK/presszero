@@ -8,6 +8,7 @@ import {
 import { DEFAULT_GEMINI_LANGUAGE } from './config.js';
 import {
   createLiveness,
+  createAutoHumanTracker,
   isBracketOnlyText,
   LIVENESS_DEFAULTS,
   MID_SENTENCE_WAKE_TEXT,
@@ -280,7 +281,8 @@ export function buildSystemPrompt({
     '- Sound natural, crisp, and direct — short sentences, no robotic filler.',
     '- Wait for the other party to speak first when the call connects (do not talk over greetings or automated menus).',
     '- If you reach an automated phone tree (IVR), listen for the right option and call the `send_dtmf` tool with the exact digits (or speak clearly if it asks for voice input).',
-    '- When you are put on hold or in a queue, call `set_phase` with `hold`, then say nothing at all. Never write or say bracketed text such as [On hold].',
+    '- When you are put on hold or in a queue, call `set_phase` with `hold`, then say nothing at all.',
+    '- Never write or say stage directions in brackets, braces or angle brackets, such as [On hold], (silence), {pause} or <no speech>. When there is nothing to say, stay silent.',
     '- Call `set_phase` with `human` the moment a live person speaks to you. Call it with `ivr` when an automated menu returns.',
     languageRule,
     '- A backchannel ("mhm", "yeah", "ok", "uh-huh") means keep going. It is not an interruption and not a request to stop.',
@@ -370,6 +372,9 @@ export function buildThinkingConfig(model, thinkingBudget, thinkingLevel = '') {
  * @param {string[]} [opts.silenceCheckInPhases] Phases where check-ins run. Default `['ivr', 'human']`.
  *   Hold never checks in. `['human']` keeps a quiet menu or a silent transfer from being ended.
  *   `[]` works like `silenceCheckIns: false`. Unknown names give a `config_warning` liveness event.
+ * @param {number} [opts.autoHumanExchanges] Default 2. In ivr, after this many back-and-forths
+ *   with no menu words, the engine sets phase human itself (source `auto`) when the model never
+ *   called `set_phase('human')`. 0 turns it off.
  * @param {boolean} [opts.logTranscripts] Default true (CLI): print each final transcript line and
  *   speaker name to the console. `false`: spoken words stay out of the console.
  * @param {Record<string, string>} [opts.promptFields] Non-blocked facts added to the built-in prompt.
@@ -424,6 +429,7 @@ export function createGeminiSession({
   bargeIn = true,
   silenceCheckIns = true,
   silenceCheckInPhases,
+  autoHumanExchanges = 2,
   logTranscripts = true,
   extraTools = [],
   onToolCall,
@@ -617,6 +623,8 @@ export function createGeminiSession({
   });
   const maxPendingFrames = Math.max(1, Math.ceil(live.config.pendingAudioMaxMs / FRAME_MS));
   callRecord.phase = live.phase();
+  // A person can talk for minutes while the model never calls set_phase('human') (2026-12-03 20:31 call).
+  const autoHuman = Number(autoHumanExchanges) > 0 ? createAutoHumanTracker({ exchanges: Number(autoHumanExchanges) }) : null;
 
   // Track streaming transcript buffers per turn
   let currentSpeaker = null;
@@ -719,6 +727,15 @@ export function createGeminiSession({
         };
         callRecord.transcript.push(entry);
         emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false });
+        if (autoHuman?.onTurn(entry.speaker, entry.text, live.phase())) {
+          const result = live.requestPhase('human', 'auto');
+          if (result.changed) {
+            callRecord.phase = live.phase();
+            console.log('[PHASE] auto -> human (back-and-forth with no menu words)');
+            drainLiveness();
+            emitState();
+          }
+        }
         const label =
           currentSpeaker === 'ai'
             ? 'AI'

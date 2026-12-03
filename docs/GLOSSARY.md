@@ -9,7 +9,8 @@ One name per thing, so a bug report, ticket or chat can point at it without a sc
 | Goal / context | What the call must achieve / the brief the voice agent gets; nothing else is shared with it | src/call.js, src/mcp_server.js |
 | Call log | Live Markdown + JSON transcript in `logs/<timestamp>_<callId>.*` | src/gemini_bridge.js |
 | Hold music | Collapsed into one `*(Hold music)*` caption in call logs | src/gemini_bridge.js |
-| Phase | `ivr`, `hold`, or `human`. The model sets it with `set_phase`. Hold turns probes and check-ins off | src/liveness.js |
+| Phase | `ivr`, `hold`, or `human`. The model sets it with `set_phase`; the engine moves ivr to human itself after an auto-human switch. Hold turns probes and check-ins off | src/liveness.js |
+| Auto-human switch | In ivr, after two back-and-forths with no menu words, the engine sets phase human (source `auto`) because the model never did | `createAutoHumanTracker` in src/liveness.js |
 | Probe | Hidden text turn that asks Gemini to call `ack`. No answer reconnects. The caller does not hear it | src/liveness.js |
 | Check-in | After a spoken model turn, in any phase except `hold`, a short varied check-in twice (12s quiet), then a polite `end_call` | src/liveness.js |
 | Barge-in | Local VAD. Server activity detection is off. `activityStart` interrupts the model. A short "mhm" does not. A real talk-over lets the current sentence finish, or 500ms, then Twilio `clear`. `bargeIn: false` leaves that timing to the caller, which calls `interrupt()` | src/gemini_bridge.js |

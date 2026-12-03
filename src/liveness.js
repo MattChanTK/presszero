@@ -67,14 +67,74 @@ function percentile(values, p) {
 }
 
 /**
- * Whole turn is only bracketed or parenthesised stage directions, such as
- * "[On hold]" or "(silence)". Real speech before or after the brackets is not.
+ * Whole turn is only stage directions in brackets, parentheses, braces or angle brackets,
+ * such as "[On hold]", "(silence)", "{pause}" or "<no speech>". Real speech before or
+ * after them is not.
  */
 export function isBracketOnlyText(text) {
   const trimmed = String(text || '').trim();
-  if (!trimmed || !/^[\[(]/.test(trimmed)) return false;
-  const stripped = trimmed.replace(/[\[(][^\]\)]*[\]\)]/g, '');
+  if (!trimmed || !/^[\[(<{]/.test(trimmed)) return false;
+  const stripped = trimmed.replace(/[\[(<{][^\])>}]*[\])>}]/g, '');
   return stripped.replace(/[\s.,!?…\-–—_~*]+/g, '').length === 0;
+}
+
+// Words an automated menu or recording says and a person rarely does. One hit keeps the
+// call in ivr. Conversational IVRs ("tell me in a few words") are listed on purpose.
+const MENU_TEXT_PATTERN = new RegExp(
+  [
+    '\\bpress(ing)?\\s+(\\d|one|two|three|four|five|six|seven|eight|nine|zero|star|pound|the)\\b',
+    '\\bfor\\s+[^.,;?!]{1,40},?\\s+(press|say|dial)\\b',
+    '\\bsay\\s+["“\']?\\w+["”\']?\\s*(,|or)\\s',
+    '\\b(main menu|menu options?|extension|pound key|star key|keypad|touch-?tone)\\b',
+    '\\b(virtual|automated|digital) (assistant|agent|system)\\b',
+    '\\bin (just )?a few words\\b',
+    '\\b(this|your) call (may|will) be (recorded|monitored)\\b',
+    '\\byour call is important\\b',
+    "\\bi (didn't|did not) (get|catch|understand) that\\b",
+    '\\bplease (stay on the line|hold)\\b',
+  ].join('|'),
+  'i'
+);
+
+/** True when a turn sounds like an automated menu or recording, not a person. */
+export function looksLikeMenuText(text) {
+  return MENU_TEXT_PATTERN.test(String(text || ''));
+}
+
+/**
+ * Moves a call out of ivr when the model never calls `set_phase('human')`. Feed it each
+ * finished transcript turn. After `exchanges` back-and-forths (an AI turn answered by a
+ * turn with no menu words) while in ivr, `onTurn` returns true once: switch to human.
+ * A menu-like turn starts the count again.
+ */
+export function createAutoHumanTracker({ exchanges = 2 } = {}) {
+  let count = 0;
+  let aiSpokeLast = false;
+  return {
+    onTurn(speaker, text, phase) {
+      if (phase !== 'ivr') {
+        count = 0;
+        aiSpokeLast = false;
+        return false;
+      }
+      if (speaker === 'ai') {
+        if (!isBracketOnlyText(text) && String(text || '').trim()) aiSpokeLast = true;
+        return false;
+      }
+      if (speaker !== 'them') return false;
+      if (looksLikeMenuText(text)) {
+        count = 0;
+        aiSpokeLast = false;
+        return false;
+      }
+      if (!aiSpokeLast) return false;
+      aiSpokeLast = false;
+      count += 1;
+      if (count < exchanges) return false;
+      count = 0;
+      return true;
+    },
+  };
 }
 
 export function createLiveness(opts = {}) {
