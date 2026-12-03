@@ -812,6 +812,9 @@ export function createGeminiSession({
     }
     currentSpeaker = speaker;
     currentText += delta;
+    // A stage-direction AI turn ([..], (..), {..}, <..>) is muted and never finalized: showing its
+    // partial text would flash "<no speech>" on screen and then remove it.
+    if (speaker === 'ai' && /^\s*[\[(<{]/.test(currentText)) return;
     emitEvent({ type: 'transcript', speaker, text: delta, partial: true });
   };
 

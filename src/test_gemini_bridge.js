@@ -2352,12 +2352,14 @@ for (const direction of ['<no speech>', '{pause}']) {
   twilioWs.readyState = WebSocket.OPEN;
   const sockets = [];
   const callRecord = { callId: 'stage', callSid: 'CA_STAGE', goal: 'x', context: '', callerName: 'Alex', transcript: [], events: [], errors: [] };
+  const events = [];
   const session = createGeminiSession({
     callRecord,
     apiKey: 'test-key',
     model: DEFAULT_GEMINI_LIVE_MODEL,
     voice: 'Charon',
     speakFirstDelayMs: 60000,
+    onEvent: (event) => events.push(event),
     createWebSocket: () => {
       const ws = new MockWebSocket('wss://gemini.test');
       sockets.push(ws);
@@ -2376,6 +2378,7 @@ for (const direction of ['<no speech>', '{pause}']) {
   });
   assert.equal(twilioWs.sent.filter((m) => m.event === 'media').length, 0, `${direction} audio is not played`);
   assert.equal(callRecord.transcript.some((t) => t.speaker === 'ai'), false, `${direction} stays out of the transcript`);
+  assert.equal(events.some((e) => e.type === 'transcript' && e.speaker === 'ai'), false, `${direction} never shows on screen, not even as a partial`);
   twilioWs.emit('close');
 }
 
