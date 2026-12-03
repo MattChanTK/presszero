@@ -67,14 +67,60 @@ function percentile(values, p) {
 }
 
 /**
- * Whole turn is only bracketed or parenthesised stage directions, such as
- * "[On hold]" or "(silence)". Real speech before or after the brackets is not.
+ * Whole turn is only stage directions in brackets, parentheses, braces or angle brackets,
+ * such as "[On hold]", "(silence)", "{pause}" or "<no speech>". Real speech before or
+ * after them is not.
  */
 export function isBracketOnlyText(text) {
   const trimmed = String(text || '').trim();
-  if (!trimmed || !/^[\[(]/.test(trimmed)) return false;
-  const stripped = trimmed.replace(/[\[(][^\]\)]*[\]\)]/g, '');
+  if (!trimmed || !/^[\[(<{]/.test(trimmed)) return false;
+  const stripped = trimmed.replace(/[\[(<{][^\])>}]*[\])>}]/g, '');
   return stripped.replace(/[\s.,!?…\-–—_~*]+/g, '').length === 0;
+}
+
+/**
+ * Hidden note: the engine asks, the model decides. Sent when a call is still in ivr after a
+ * few back-and-forths. A person or an AI agent you talk with in full sentences is `human`;
+ * a menu, recording or keyword system is `ivr`.
+ */
+export const PHASE_ASK_TEXT =
+  'Hidden note, not from the caller. Do not mention it. You are still in phase ivr after several back-and-forths. ' +
+  'Decide from what you heard: if you are talking with a live person, or with an AI agent that holds a normal conversation, ' +
+  'call `set_phase` with `human`. If it is an automated menu, a recording, or a system that wants keypresses or keywords, ' +
+  'call `set_phase` with `ivr`. Do not speak; just call the tool.';
+
+/**
+ * Decides when to ask the model about the phase, never the phase itself. Feed it each
+ * finished transcript turn. In ivr, after `exchanges` back-and-forths (a real AI turn
+ * answered by the other side) with no phase change, `onTurn` returns true: send
+ * PHASE_ASK_TEXT. Each ask doubles the wait for the next one, so a long menu is not
+ * asked about every few turns. Leaving ivr starts over.
+ */
+export function createPhaseAskTracker({ exchanges = 2 } = {}) {
+  let count = 0;
+  let needed = exchanges;
+  let aiSpokeLast = false;
+  return {
+    onTurn(speaker, text, phase) {
+      if (phase !== 'ivr') {
+        count = 0;
+        needed = exchanges;
+        aiSpokeLast = false;
+        return false;
+      }
+      if (speaker === 'ai') {
+        if (String(text || '').trim() && !isBracketOnlyText(text)) aiSpokeLast = true;
+        return false;
+      }
+      if (speaker !== 'them' || !aiSpokeLast) return false;
+      aiSpokeLast = false;
+      count += 1;
+      if (count < needed) return false;
+      count = 0;
+      needed *= 2;
+      return true;
+    },
+  };
 }
 
 export function createLiveness(opts = {}) {

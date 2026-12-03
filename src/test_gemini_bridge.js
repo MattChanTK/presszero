@@ -2346,4 +2346,40 @@ const FAREWELL = 'I understand. Thank you for your time. Goodbye.';
   hangTw.emit('close');
 }
 
+// 2026-12-03 21:12 call: "<no speech>" and "{pause}" were still heard. Their audio is dropped like [..].
+for (const direction of ['<no speech>', '{pause}']) {
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const callRecord = { callId: 'stage', callSid: 'CA_STAGE', goal: 'x', context: '', callerName: 'Alex', transcript: [], events: [], errors: [] };
+  const events = [];
+  const session = createGeminiSession({
+    callRecord,
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    onEvent: (event) => events.push(event),
+    createWebSocket: () => {
+      const ws = new MockWebSocket('wss://gemini.test');
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  session.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_STAGE', callSid: 'CA_STAGE' } });
+  sockets[0].open();
+  sockets[0].receive({ setupComplete: {} });
+  sockets[0].receive({ serverContent: { outputTranscription: { text: direction } } });
+  const pcm = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm.writeInt16LE(1000, i * 2);
+  sockets[0].receive({
+    serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm.toString('base64') } }] }, turnComplete: true },
+  });
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'media').length, 0, `${direction} audio is not played`);
+  assert.equal(callRecord.transcript.some((t) => t.speaker === 'ai'), false, `${direction} stays out of the transcript`);
+  assert.equal(events.some((e) => e.type === 'transcript' && e.speaker === 'ai'), false, `${direction} never shows on screen, not even as a partial`);
+  twilioWs.emit('close');
+}
+
 console.log('All Gemini bridge tests passed!');

@@ -9,6 +9,7 @@ import {
   scrubSecretText,
 } from './gemini_bridge.js';
 import { DEFAULT_GEMINI_LIVE_MODEL } from './config.js';
+import { PHASE_ASK_TEXT } from './liveness.js';
 
 const secret = 'abc123secret';
 const keyUrl = `wss://example.test/ws?key=${secret}`;
@@ -827,6 +828,57 @@ for (const broken of [() => '', () => { throw new Error('boom'); }]) {
     session.close();
   } finally {
     console.error = realError;
+  }
+}
+
+// The model never calls set_phase('human'): after two back-and-forths in ivr the engine asks it
+// (hidden note) and the model decides. phaseAskExchanges: 0 never asks.
+for (const [label, options, asks] of [
+  ['default', {}, 1],
+  ['off', { phaseAskExchanges: 0 }, 0],
+]) {
+  let ws = null;
+  const callRecord = record();
+  const realLog = console.log;
+  console.log = () => {};
+  try {
+    const session = createGeminiBridge({
+      callRecord,
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      logTranscripts: false,
+      transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+      createWebSocket: () => {
+        ws = new MockWS();
+        return ws;
+      },
+      ...options,
+    });
+    session.start({ streamSid: 'local' });
+    ws.open();
+    ws.receive({ setupComplete: {} });
+    const askCount = () => ws.sent.filter((m) => m.clientContent?.turns?.[0]?.parts?.[0]?.text === PHASE_ASK_TEXT).length;
+    // Live-call order: their words arrive with no turnComplete; their turn flushes when the
+    // model's answer starts; the model's turnComplete ends its answer.
+    ws.receive({ serverContent: { outputTranscription: { text: 'I am calling to book a flight.' }, turnComplete: true } });
+    ws.receive({ serverContent: { inputTranscription: { text: 'Hi, how can I help?' } } });
+    ws.receive({ serverContent: { outputTranscription: { text: 'Japan, please.' } } });
+    ws.receive({ serverContent: { turnComplete: true } });
+    ws.receive({ serverContent: { inputTranscription: { text: 'Sure, what dates?' } } });
+    ws.receive({ serverContent: { outputTranscription: { text: 'Next Friday.' } } });
+    assert.equal(askCount(), 0, `${label}: never asks while the model is answering`);
+    ws.receive({ serverContent: { turnComplete: true } });
+    const sentAsks = askCount();
+    assert.equal(sentAsks, asks, `${label}: hidden phase ask sent`);
+    assert.equal(callRecord.events.filter((e) => e.type === 'phase_ask').length, asks, `${label}: ask logged`);
+    assert.equal(session.phase(), 'ivr', `${label}: the engine never sets the phase itself`);
+    ws.receive({ serverContent: { turnComplete: true } });
+    assert.equal(askCount(), asks, `${label}: asked once, not again on the next turnComplete`);
+    session.close();
+  } finally {
+    console.log = realLog;
   }
 }
 

@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import {
   CHECK_IN_TEXT,
   checkInNote,
+  createPhaseAskTracker,
   createLiveness,
   END_POLITELY_TEXT,
   isBracketOnlyText,
   LIVENESS_DEFAULTS,
+  PHASE_ASK_TEXT,
   PROBE_PHASE_TEXT,
   PROBE_REPLY_TEXT,
 } from './liveness.js';
@@ -302,6 +304,41 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   assert.equal(isBracketOnlyText('Hello [note]'), false);
   assert.equal(isBracketOnlyText('[On hold] hello'), false);
   assert.equal(isBracketOnlyText(''), false);
+  // 2026-12-03 call: the model said "<no speech>{pause}" aloud.
+  assert.equal(isBracketOnlyText('<no speech>{pause}'), true);
+  assert.equal(isBracketOnlyText('{pause}'), true);
+  assert.equal(isBracketOnlyText('<no speech> sure, go ahead'), false);
+}
+
+// 11b. Still in ivr after back-and-forths: ask the model, with backoff. The model decides.
+{
+  assert.match(PHASE_ASK_TEXT, /set_phase/);
+  assert.match(PHASE_ASK_TEXT, /AI agent/);
+  const tracker = createPhaseAskTracker({ exchanges: 2 });
+  assert.equal(tracker.onTurn('them', 'Hi, how can I help?', 'ivr'), false, 'no AI turn yet');
+  assert.equal(tracker.onTurn('ai', 'Hi, I am calling to book a flight.', 'ivr'), false);
+  assert.equal(tracker.onTurn('them', 'Sure, where to?', 'ivr'), false, 'one exchange is not enough');
+  assert.equal(tracker.onTurn('ai', '<no speech>', 'ivr'), false, 'stage directions are not an AI turn');
+  assert.equal(tracker.onTurn('them', 'Hello?', 'ivr'), false);
+  assert.equal(tracker.onTurn('ai', 'Japan, please.', 'ivr'), false);
+  assert.equal(tracker.onTurn('them', 'Okay, what dates?', 'ivr'), true, 'second exchange asks');
+
+  let asks = 0;
+  for (let i = 0; i < 4; i++) {
+    tracker.onTurn('ai', 'Agent.', 'ivr');
+    if (tracker.onTurn('them', 'Okay.', 'ivr')) asks += 1;
+  }
+  assert.equal(asks, 1, 'next ask waits 4 exchanges, not 2');
+
+  tracker.onTurn('ai', 'Hello.', 'human');
+  for (let i = 0; i < 3; i++) {
+    tracker.onTurn('ai', 'Hello.', 'human');
+    assert.equal(tracker.onTurn('them', 'Hi.', 'human'), false, 'only asks in ivr');
+  }
+  tracker.onTurn('ai', 'Back to the menu.', 'ivr');
+  tracker.onTurn('them', 'Main menu.', 'ivr');
+  tracker.onTurn('ai', 'Agent.', 'ivr');
+  assert.equal(tracker.onTurn('them', 'Okay.', 'ivr'), true, 'leaving ivr resets the backoff');
 }
 
 // Connect arms a check-in. ack is not speech and does not move that timer.

@@ -11,6 +11,8 @@ import {
   isBracketOnlyText,
   LIVENESS_DEFAULTS,
   MID_SENTENCE_WAKE_TEXT,
+  createPhaseAskTracker,
+  PHASE_ASK_TEXT,
 } from './liveness.js';
 
 const BUILTIN_TOOL_NAMES = ['send_dtmf', 'set_speaker_name', 'ack', 'set_phase', 'end_call'];
@@ -280,7 +282,8 @@ export function buildSystemPrompt({
     '- Sound natural, crisp, and direct — short sentences, no robotic filler.',
     '- Wait for the other party to speak first when the call connects (do not talk over greetings or automated menus).',
     '- If you reach an automated phone tree (IVR), listen for the right option and call the `send_dtmf` tool with the exact digits (or speak clearly if it asks for voice input).',
-    '- When you are put on hold or in a queue, call `set_phase` with `hold`, then say nothing at all. Never write or say bracketed text such as [On hold].',
+    '- When you are put on hold or in a queue, call `set_phase` with `hold`, then say nothing at all.',
+    '- Never write or say stage directions in brackets, braces or angle brackets, such as [On hold], (silence), {pause} or <no speech>. When there is nothing to say, stay silent.',
     '- Call `set_phase` with `human` the moment a live person speaks to you. Call it with `ivr` when an automated menu returns.',
     languageRule,
     '- A backchannel ("mhm", "yeah", "ok", "uh-huh") means keep going. It is not an interruption and not a request to stop.',
@@ -370,6 +373,9 @@ export function buildThinkingConfig(model, thinkingBudget, thinkingLevel = '') {
  * @param {string[]} [opts.silenceCheckInPhases] Phases where check-ins run. Default `['ivr', 'human']`.
  *   Hold never checks in. `['human']` keeps a quiet menu or a silent transfer from being ended.
  *   `[]` works like `silenceCheckIns: false`. Unknown names give a `config_warning` liveness event.
+ * @param {number} [opts.phaseAskExchanges] Default 2. Still in ivr after this many back-and-forths,
+ *   the engine asks the model (hidden note) whether it is talking with a person or a system; the
+ *   model answers with `set_phase`. Each ask doubles the wait for the next. 0 turns it off.
  * @param {boolean} [opts.logTranscripts] Default true (CLI): print each final transcript line and
  *   speaker name to the console. `false`: spoken words stay out of the console.
  * @param {Record<string, string>} [opts.promptFields] Non-blocked facts added to the built-in prompt.
@@ -424,6 +430,7 @@ export function createGeminiSession({
   bargeIn = true,
   silenceCheckIns = true,
   silenceCheckInPhases,
+  phaseAskExchanges = 2,
   logTranscripts = true,
   extraTools = [],
   onToolCall,
@@ -617,6 +624,10 @@ export function createGeminiSession({
   });
   const maxPendingFrames = Math.max(1, Math.ceil(live.config.pendingAudioMaxMs / FRAME_MS));
   callRecord.phase = live.phase();
+  // A person can talk for minutes while the model never calls set_phase('human') (2026-12-03 20:31 call).
+  // The engine only picks when to ask; the model decides, since the other side may be a person or an AI.
+  const phaseAsk = Number(phaseAskExchanges) > 0 ? createPhaseAskTracker({ exchanges: Number(phaseAskExchanges) }) : null;
+  let phaseAskPending = false;
 
   // Track streaming transcript buffers per turn
   let currentSpeaker = null;
@@ -719,6 +730,9 @@ export function createGeminiSession({
         };
         callRecord.transcript.push(entry);
         emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false });
+        // Their turn flushes when the model starts answering; asking now would cut that answer off.
+        // Wait for the model's turnComplete (maybeSendPhaseAsk).
+        if (phaseAsk?.onTurn(entry.speaker, entry.text, live.phase())) phaseAskPending = true;
         const label =
           currentSpeaker === 'ai'
             ? 'AI'
@@ -798,6 +812,9 @@ export function createGeminiSession({
     }
     currentSpeaker = speaker;
     currentText += delta;
+    // A stage-direction AI turn ([..], (..), {..}, <..>) is muted and never finalized: showing its
+    // partial text would flash "<no speech>" on screen and then remove it.
+    if (speaker === 'ai' && /^\s*[\[(<{]/.test(currentText)) return;
     emitEvent({ type: 'transcript', speaker, text: delta, partial: true });
   };
 
@@ -1643,6 +1660,20 @@ export function createGeminiSession({
     return modelAudioThisTurn || aiTurnInProgress || toolPendingNow();
   }
 
+  /** Send a due phase ask only between model turns. Dropped if the phase already left ivr. */
+  function maybeSendPhaseAsk() {
+    if (!phaseAskPending) return;
+    if (live.phase() !== 'ivr' || closed || hangupPending) {
+      phaseAskPending = false;
+      return;
+    }
+    if (!geminiReady || modelTurnOpen()) return;
+    phaseAskPending = false;
+    console.log(`[CALL ${callRecord.callId}] phase ask (still ivr after back-and-forths)`);
+    callRecord.events.push({ time: new Date().toISOString(), type: 'phase_ask', phase: live.phase() });
+    sendHiddenTurn(PHASE_ASK_TEXT);
+  }
+
   function finishGoAwayHandover() {
     if (closed || !goAwayArmed || goAwayDone || hangupPending) return;
     goAwayDone = true;
@@ -2018,7 +2049,7 @@ export function createGeminiSession({
         }
         if (sc.outputTranscription?.text) {
           const delta = sc.outputTranscription.text;
-          if ((currentSpeaker !== 'ai' || !currentText) && /^\s*[\[(]/.test(delta)) {
+          if ((currentSpeaker !== 'ai' || !currentText) && /^\s*[\[(<{]/.test(delta)) {
             dropAiAudio = true;
             sendTwilioClear();
           }
@@ -2035,7 +2066,7 @@ export function createGeminiSession({
             emitCounters();
             const mulawB64 = geminiPcm24kToTwilioMulaw8k(part.inlineData.data);
             if (dropAiAudio) {
-              // Bracket-only turn. Up to one chunk may already have played if audio beat the transcript.
+              // Stage-direction turn ([..], (..), {..}, <..>). Up to one chunk may already have played if audio beat the transcript.
             } else if (hangupAudioClosed) {
               // The goodbye turn is over. Do not play a later narration.
             } else if (mulawB64 && streamSid) {
@@ -2085,6 +2116,7 @@ export function createGeminiSession({
           if (hangupDeferMark && !hangupPostToolAudio) armHangupGrace();
           releaseHangupMarkHold();
           maybeFinishGoAway();
+          maybeSendPhaseAsk();
         }
       }
 
