@@ -216,6 +216,20 @@ assert.throws(
   assert.ok(record0.events.some((event) => event.type === 'tool_reply' && event.name === 'set_phase' && event.scheduling === 'SILENT'));
   ws.receive({ serverContent: { turnComplete: true } });
   assert.deepEqual(record0.events.filter((event) => event.type === 'model_turn').map((event) => event.spoken), [false]);
+
+  // set_phase human and end_call in one batch: no "reply now" after "do not speak again".
+  ws.receive({ toolCall: { functionCalls: [{ id: 'ph4', name: 'set_phase', args: { phase: 'ivr' } }] } });
+  push(loud, 600);
+  push(quiet, 1500);
+  ws.receive({
+    toolCall: {
+      functionCalls: [
+        { id: 'ph5', name: 'set_phase', args: { phase: 'human' } },
+        { id: 'end5', name: 'end_call', args: { reason: 'done', summary: 'x' } },
+      ],
+    },
+  });
+  assert.equal(replyNotes(), 2, 'no reply-now note when the batch ends the call');
   session.close();
 }
 

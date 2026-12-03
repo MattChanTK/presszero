@@ -1529,9 +1529,23 @@ export function createGeminiSession({
     syncToolRuntime();
   };
 
+  /** One call-log row per tool reply sent: name and scheduling only, never args or results. */
+  const logToolReply = (row) => {
+    callRecord.events.push({
+      time: new Date().toISOString(),
+      type: 'tool_reply',
+      name: row.name,
+      scheduling: row.scheduling ?? 'default',
+      error: Boolean(row.response?.error),
+    });
+  };
+
+  // Deferred replies (replyTool, expiry, queued after a reconnect) all go out here.
   const sendToolRow = (row) => {
     if (!geminiReady) return false;
-    return sendToGemini({ toolResponse: { functionResponses: [row] } });
+    const sent = sendToGemini({ toolResponse: { functionResponses: [row] } });
+    if (sent) logToolReply(row);
+    return sent;
   };
 
   const flushQueuedReplies = () => {
@@ -2195,11 +2209,16 @@ export function createGeminiSession({
               });
             }
           }
-          for (const row of responses) {
-            callRecord.events.push({ time: new Date().toISOString(), type: 'tool_reply', name: row.name, scheduling: row.scheduling ?? 'default', error: Boolean(row.response?.error) });
+          if (responses.length > 0 && sendOnWs(ws, { toolResponse: { functionResponses: responses } })) {
+            for (const row of responses) logToolReply(row);
           }
-          if (responses.length > 0) sendOnWs(ws, { toolResponse: { functionResponses: responses } });
-          if (replyNowAfterTools) {
+          // Never after a hangup: "reply now" would contradict "do not speak again".
+          const endingCall =
+            hangupPending ||
+            hangupAwaitingGoodbye ||
+            hangupCloseAudioAfterTurn ||
+            msg.toolCall.functionCalls.some((fn) => fn.name === 'end_call');
+          if (replyNowAfterTools && !endingCall) {
             callRecord.events.push({ time: new Date().toISOString(), type: 'reply_now_note' });
             sendHiddenTurn(REPLY_NOW_TEXT);
           }
