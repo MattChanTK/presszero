@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
-import { linearToMulawSample } from './audio.js';
+import { linearToMulawSample, synthesizeDtmfMulawChunks } from './audio.js';
 import {
   createGeminiBridge,
   createGeminiSession,
@@ -510,6 +510,91 @@ assert.throws(
   t += 500;
   await new Promise((resolve) => setTimeout(resolve, 80));
   assert.equal(ws.sent.filter((message) => message.clientContent).length, 0, 'deferred tool blocks the check-in');
+  session.close();
+}
+
+// Chunked blind audio clears once and stays gated for the whole clip.
+{
+  let t = 0;
+  const trace = [];
+  let ws = null;
+  const chunks = synthesizeDtmfMulawChunks('1234');
+  assert.ok(chunks.length > 10);
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    bargeIn: false,
+    now: () => t,
+    transport: {
+      sendAudio(payload) {
+        trace.push(['audio', payload]);
+      },
+      clear() {
+        trace.push(['clear']);
+      },
+      isOpen: () => true,
+    },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  let totalMs = 0;
+  for (const chunk of chunks) {
+    session.playLineAudio(chunk);
+    totalMs += Math.max(20, Math.ceil(Buffer.from(chunk, 'base64').length / 8));
+  }
+  assert.equal(trace.filter((row) => row[0] === 'clear').length, 1);
+  assert.equal(trace.filter((row) => row[0] === 'audio').length, chunks.length);
+  t = Math.floor(totalMs / 2);
+  const before = ws.sent.filter((message) => message.realtimeInput?.audio).length;
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  for (let i = 0; i < 10; i++) {
+    t += 20;
+    session.pushMulaw8k(loud);
+  }
+  assert.equal(ws.sent.filter((message) => message.realtimeInput?.audio).length, before);
+  assert.equal(ws.sent.filter((message) => message.realtimeInput?.activityStart).length, 0);
+  session.close();
+}
+
+// A deferred tool times out instead of holding the line forever.
+{
+  const events = [];
+  let ws = null;
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    deferMaxMs: 30,
+    onEvent: (event) => events.push(event),
+    onToolCall: () => ({ defer: true }),
+    extraTools: [{ name: 'transfer_to_user', description: 'hand off', parameters: { type: 'OBJECT', properties: {} } }],
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({ toolCall: { functionCalls: [{ id: 'slow', name: 'transfer_to_user', args: {} }] } });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(events.some((event) => event.type === 'tool_cancelled' && event.id === 'slow' && event.reason === 'timeout'));
+  assert.ok(
+    ws.sent.some((message) =>
+      message.toolResponse?.functionResponses?.some((row) => row.id === 'slow' && row.response?.error)
+    )
+  );
   session.close();
 }
 

@@ -15,6 +15,7 @@ import {
 
 const BUILTIN_TOOL_NAMES = ['send_dtmf', 'set_speaker_name', 'ack', 'set_phase', 'end_call'];
 const COUNTER_EMIT_MS = 1000;
+export const DEFER_MAX_MS = 120000;
 
 const GEMINI_LIVE_WS_URL =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -397,6 +398,7 @@ export function createGeminiSession({
   goAwayTimeLeftMarginMs = GOAWAY_TIMELEFT_MARGIN_MS,
   testGoAwayAfterMs = 0,
   testGoAwayEveryMs = 0,
+  deferMaxMs = DEFER_MAX_MS,
   onHangupRequested,
   onUpdate,
   onFinished,
@@ -1387,15 +1389,16 @@ export function createGeminiSession({
 
   const playLineAudio = (mulaw8kBase64) => {
     if (!mulaw8kBase64 || closed || !lineOpen()) return;
-    sendTwilioClear();
+    const at = now();
+    if (!lineAudible(at)) sendTwilioClear();
     const raw = Buffer.from(mulaw8kBase64, 'base64');
     const pcm = decodeMulaw(raw);
     outboundRms = Math.max(outboundRms, computePcm16Rms(pcm));
-    outboundRmsAt = now();
+    outboundRmsAt = at;
     const durMs = Math.max(20, Math.ceil(raw.length / 8));
-    const until = now() + durMs + ECHO_TAIL_MS;
-    if (until > lineAudioUntilMs) lineAudioUntilMs = until;
-    lastBotAudioAtMs = now();
+    const contentEnd = Math.max(lineAudioUntilMs - ECHO_TAIL_MS, at);
+    lineAudioUntilMs = contentEnd + durMs + ECHO_TAIL_MS;
+    lastBotAudioAtMs = at;
     speechActive = false;
     speechStartedAt = null;
     lastSpeechAt = null;
@@ -1430,12 +1433,30 @@ export function createGeminiSession({
     });
   };
 
+  const clearDeferredTimer = (pending) => {
+    if (pending?.timer) clearTimeout(pending.timer);
+  };
+
   const cancelDeferred = (reason) => {
     for (const [id, pending] of deferredById) {
+      clearDeferredTimer(pending);
       emitEvent({ type: 'tool_cancelled', id, name: pending.name, reason });
     }
     deferredById.clear();
     queuedReplies.clear();
+    syncToolRuntime();
+  };
+
+  const expireDeferred = (id) => {
+    const pending = deferredById.get(id);
+    if (!pending || closed) return;
+    clearDeferredTimer(pending);
+    deferredById.delete(id);
+    queuedReplies.delete(id);
+    emitEvent({ type: 'tool_cancelled', id, name: pending.name, reason: 'timeout' });
+    if (pending.generation === sessionGeneration) {
+      sendToolRow({ id, name: pending.name, response: { error: 'deferred tool timed out' } });
+    }
     syncToolRuntime();
   };
 
@@ -1452,6 +1473,7 @@ export function createGeminiSession({
         continue;
       }
       if (!sendToolRow(row)) continue;
+      clearDeferredTimer(pending);
       queuedReplies.delete(id);
       deferredById.delete(id);
     }
@@ -1468,6 +1490,7 @@ export function createGeminiSession({
     const row = { id, name: name || pending.name, response };
     if (scheduling) row.scheduling = scheduling;
     if (pending.generation !== sessionGeneration || reconnectPlan === 'fresh') {
+      clearDeferredTimer(pending);
       deferredById.delete(id);
       queuedReplies.delete(id);
       emitEvent({ type: 'tool_cancelled', id, name: pending.name, reason: 'fresh_session' });
@@ -1475,6 +1498,7 @@ export function createGeminiSession({
       return false;
     }
     if (sendToolRow(row)) {
+      clearDeferredTimer(pending);
       deferredById.delete(id);
       queuedReplies.delete(id);
       syncToolRuntime();
@@ -1501,6 +1525,7 @@ export function createGeminiSession({
   const cleanup = () => {
     if (closed) return;
     closed = true;
+    cancelDeferred('session_closed');
     cancelSpeakFirst();
     clearHangupWait();
     clearConnectTimer();
@@ -2000,7 +2025,8 @@ export function createGeminiSession({
                 continue;
               }
               if (decision && decision.defer) {
-                deferredById.set(fn.id, { name: fn.name, generation: sessionGeneration });
+                const timer = deferMaxMs > 0 ? armTimer(() => expireDeferred(fn.id), deferMaxMs) : null;
+                deferredById.set(fn.id, { name: fn.name, generation: sessionGeneration, timer });
                 continue;
               }
               if (decision && Object.prototype.hasOwnProperty.call(decision, 'response')) {
