@@ -8,6 +8,7 @@ import {
   isBracketOnlyText,
   LIVENESS_DEFAULTS,
   PHASE_ASK_TEXT,
+  UNHEARD_TURN_TEXT,
   PROBE_PHASE_TEXT,
   PROBE_REPLY_TEXT,
 } from './liveness.js';
@@ -339,6 +340,92 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   tracker.onTurn('them', 'Main menu.', 'ivr');
   tracker.onTurn('ai', 'Agent.', 'ivr');
   assert.equal(tracker.onTurn('them', 'Okay.', 'ivr'), true, 'leaving ivr resets the backoff');
+}
+
+// 11c. The phase ask is a liveness probe: one owner, idle model only, never beside another
+// note, and an unanswered ask is not a session failure.
+{
+  const { live, jump } = harness({ silenceCheckIns: false });
+  live.onTranscriptTurn('ai', 'Hi, I am calling to book a flight.');
+  live.onTranscriptTurn('them', 'Sure, where to?');
+  live.onTranscriptTurn('ai', 'Japan.');
+  live.onModelActivity({ via: 'audio' });
+  live.onTranscriptTurn('them', 'What dates?');
+  let step = jump(500);
+  assert.equal(step.actions.length, 0, 'model just spoke: not idle yet');
+  step = jump(2000);
+  assert.equal(step.actions.length, 1);
+  assert.equal(step.actions[0].kind, 'phase_ask');
+  assert.equal(step.actions[0].text, PHASE_ASK_TEXT);
+  assert.equal(live.probingKind(), 'phase_ask');
+  step = jump(3000);
+  assert.equal(step.actions.length, 0, 'unanswered ask: no reconnect or hangup');
+  assert.ok(step.events.some((e) => e.type === 'probe_unanswered' && e.kind === 'phase_ask'));
+  assert.equal(live.status(), 'healthy');
+  assert.equal(live.stats().probeTimeouts ?? 0, 0, 'not counted as a probe timeout');
+
+  // Answered: set_phase from the model clears the probe.
+  const answered = harness({ silenceCheckIns: false });
+  for (const [s1, s2] of [['Hi.', 'Hello?'], ['Booking.', 'Okay.']]) {
+    answered.live.onTranscriptTurn('ai', s1);
+    answered.live.onTranscriptTurn('them', s2);
+  }
+  assert.equal(answered.jump(2500).actions[0]?.kind, 'phase_ask');
+  answered.live.onModelActivity({ via: 'tool', tool: 'set_phase' });
+  answered.live.requestPhase('human', 'check');
+  assert.equal(answered.live.probingKind(), null);
+  assert.equal(answered.live.phase(), 'human');
+
+  // Leaving ivr drops a due ask; a reply probe goes first and the ask waits.
+  const left = harness({ silenceCheckIns: false });
+  for (const [s1, s2] of [['Hi.', 'Hello?'], ['Booking.', 'Okay.']]) {
+    left.live.onTranscriptTurn('ai', s1);
+    left.live.onTranscriptTurn('them', s2);
+  }
+  left.live.requestPhase('hold', 'model');
+  left.live.requestPhase('ivr', 'model');
+  assert.equal(left.jump(2500).actions.length, 0, 'due ask dropped when the phase left ivr');
+
+  const busy = harness({ silenceCheckIns: false });
+  for (const [s1, s2] of [['Hi.', 'Hello?'], ['Booking.', 'Okay.']]) {
+    busy.live.onTranscriptTurn('ai', s1);
+    busy.live.onTranscriptTurn('them', s2);
+  }
+  finishCaller(busy.live, busy.jump);
+  const acts = busy.jump(5000).actions;
+  assert.deepEqual(acts.map((a) => a.kind), ['reply_owed'], 'one note at a time: the reply probe, not both');
+  busy.live.onModelActivity({ via: 'tool', tool: 'ack' });
+  const later = busy.jump(2500).actions;
+  assert.deepEqual(later.map((a) => a.kind), ['phase_ask'], 'the due ask goes out after the reply probe is answered');
+
+  // An unheard (muted) turn gets one note once the model is idle; it is not a probe with a timeout.
+  const unheard = harness({ silenceCheckIns: false });
+  unheard.live.onModelActivity({ via: 'transcript' });
+  unheard.live.noteUnheardTurn();
+  assert.equal(unheard.jump(500).actions.length, 0, 'waits for an idle model');
+  const note = unheard.jump(2000).actions;
+  assert.deepEqual(note.map((a) => a.kind), ['unheard_turn']);
+  assert.equal(note[0].text, UNHEARD_TURN_TEXT);
+  assert.equal(unheard.live.probingKind(), null, 'no ack timeout for this note');
+  assert.equal(unheard.jump(5000).actions.length, 0, 'sent once');
+
+  // A heard turn before the note goes out makes it stale.
+  const stale = harness({ silenceCheckIns: false });
+  stale.live.noteUnheardTurn();
+  stale.live.onTranscriptTurn('ai', 'Yes, this is Alex.');
+  assert.equal(stale.jump(3000).actions.some((a) => a.kind === 'unheard_turn'), false, 'no note about a turn that was heard');
+
+  // At most two notes in a row: a model that keeps muting itself does not loop.
+  const stubborn = harness({ silenceCheckIns: false });
+  let notes = 0;
+  for (let i = 0; i < 4; i++) {
+    stubborn.live.noteUnheardTurn();
+    notes += stubborn.jump(3000).actions.filter((a) => a.kind === 'unheard_turn').length;
+  }
+  assert.equal(notes, 2, 'capped at two in a row');
+  stubborn.live.onTranscriptTurn('them', 'Hello?');
+  stubborn.live.noteUnheardTurn();
+  assert.equal(stubborn.jump(3000).actions.filter((a) => a.kind === 'unheard_turn').length, 1, 'a heard turn resets the cap');
 }
 
 // Connect arms a check-in. ack is not speech and does not move that timer.

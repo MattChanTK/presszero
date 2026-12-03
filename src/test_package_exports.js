@@ -21,10 +21,18 @@ import {
   createGeminiBridge,
   createGeminiSession,
 } from 'presszero/gemini-bridge';
-import { createGeminiBridge as createFromRoot } from 'presszero';
+import { createGeminiBridge as createFromRoot, ENGINE_PHONE_RULES, buildSystemPrompt as buildFromRoot } from 'presszero';
 import { startPublicTunnel } from 'presszero/tunnel';
 
 assert.equal(createFromRoot, createGeminiBridge);
+// Apps include these lines in their own prompt; the built-in prompt carries the same ones.
+assert.match(ENGINE_PHONE_RULES.STAGE_DIRECTIONS, /<no speech>/);
+assert.match(ENGINE_PHONE_RULES.BACKCHANNEL, /backchannel/);
+assert.equal(Object.isFrozen(ENGINE_PHONE_RULES), true);
+{
+  const builtIn = buildFromRoot({ goal: 'x', context: '', callerName: 'Alex' });
+  for (const line of Object.values(ENGINE_PHONE_RULES)) assert.ok(builtIn.includes(line), 'built-in prompt uses the shared line');
+}
 assert.equal(typeof startPublicTunnel, 'function');
 assert.ok(HARD_BLOCKED_FIELDS.includes('pin'));
 assert.throws(() => assertNoHardBlockedOverride({ fieldOverrides: { fullSsn: true } }), /full_ssn/);
