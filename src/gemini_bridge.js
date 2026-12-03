@@ -627,6 +627,7 @@ export function createGeminiSession({
   // A person can talk for minutes while the model never calls set_phase('human') (2026-12-03 20:31 call).
   // The engine only picks when to ask; the model decides, since the other side may be a person or an AI.
   const phaseAsk = Number(phaseAskExchanges) > 0 ? createPhaseAskTracker({ exchanges: Number(phaseAskExchanges) }) : null;
+  let phaseAskPending = false;
 
   // Track streaming transcript buffers per turn
   let currentSpeaker = null;
@@ -729,11 +730,9 @@ export function createGeminiSession({
         };
         callRecord.transcript.push(entry);
         emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false });
-        if (phaseAsk?.onTurn(entry.speaker, entry.text, live.phase()) && geminiReady && !closed) {
-          console.log(`[CALL ${callRecord.callId}] phase ask (still ivr after back-and-forths)`);
-          callRecord.events.push({ time: now, type: 'phase_ask', phase: live.phase() });
-          sendHiddenTurn(PHASE_ASK_TEXT);
-        }
+        // Their turn flushes when the model starts answering; asking now would cut that answer off.
+        // Wait for the model's turnComplete (maybeSendPhaseAsk).
+        if (phaseAsk?.onTurn(entry.speaker, entry.text, live.phase())) phaseAskPending = true;
         const label =
           currentSpeaker === 'ai'
             ? 'AI'
@@ -1658,6 +1657,20 @@ export function createGeminiSession({
     return modelAudioThisTurn || aiTurnInProgress || toolPendingNow();
   }
 
+  /** Send a due phase ask only between model turns. Dropped if the phase already left ivr. */
+  function maybeSendPhaseAsk() {
+    if (!phaseAskPending) return;
+    if (live.phase() !== 'ivr' || closed || hangupPending) {
+      phaseAskPending = false;
+      return;
+    }
+    if (!geminiReady || modelTurnOpen()) return;
+    phaseAskPending = false;
+    console.log(`[CALL ${callRecord.callId}] phase ask (still ivr after back-and-forths)`);
+    callRecord.events.push({ time: new Date().toISOString(), type: 'phase_ask', phase: live.phase() });
+    sendHiddenTurn(PHASE_ASK_TEXT);
+  }
+
   function finishGoAwayHandover() {
     if (closed || !goAwayArmed || goAwayDone || hangupPending) return;
     goAwayDone = true;
@@ -2100,6 +2113,7 @@ export function createGeminiSession({
           if (hangupDeferMark && !hangupPostToolAudio) armHangupGrace();
           releaseHangupMarkHold();
           maybeFinishGoAway();
+          maybeSendPhaseAsk();
         }
       }
 

@@ -87,7 +87,7 @@ export const PHASE_ASK_TEXT =
   'Hidden note, not from the caller. Do not mention it. You are still in phase ivr after several back-and-forths. ' +
   'Decide from what you heard: if you are talking with a live person, or with an AI agent that holds a normal conversation, ' +
   'call `set_phase` with `human`. If it is an automated menu, a recording, or a system that wants keypresses or keywords, ' +
-  'call `set_phase` with `ivr`. Then, if they are waiting for your reply, answer them.';
+  'call `set_phase` with `ivr`. Do not speak; just call the tool.';
 
 /**
  * Decides when to ask the model about the phase, never the phase itself. Feed it each

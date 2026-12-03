@@ -859,15 +859,23 @@ for (const [label, options, asks] of [
     session.start({ streamSid: 'local' });
     ws.open();
     ws.receive({ setupComplete: {} });
-    for (const line of ['Hi, how can I help?', 'Sure, what dates?']) {
-      ws.receive({ serverContent: { outputTranscription: { text: 'I am calling to book a flight.' }, turnComplete: true } });
-      ws.receive({ serverContent: { inputTranscription: { text: line }, turnComplete: true } });
-    }
-    ws.receive({ serverContent: { outputTranscription: { text: 'Thanks.' }, turnComplete: true } });
-    const sentAsks = ws.sent.filter((m) => m.clientContent?.turns?.[0]?.parts?.[0]?.text === PHASE_ASK_TEXT).length;
+    const askCount = () => ws.sent.filter((m) => m.clientContent?.turns?.[0]?.parts?.[0]?.text === PHASE_ASK_TEXT).length;
+    // Live-call order: their words arrive with no turnComplete; their turn flushes when the
+    // model's answer starts; the model's turnComplete ends its answer.
+    ws.receive({ serverContent: { outputTranscription: { text: 'I am calling to book a flight.' }, turnComplete: true } });
+    ws.receive({ serverContent: { inputTranscription: { text: 'Hi, how can I help?' } } });
+    ws.receive({ serverContent: { outputTranscription: { text: 'Japan, please.' } } });
+    ws.receive({ serverContent: { turnComplete: true } });
+    ws.receive({ serverContent: { inputTranscription: { text: 'Sure, what dates?' } } });
+    ws.receive({ serverContent: { outputTranscription: { text: 'Next Friday.' } } });
+    assert.equal(askCount(), 0, `${label}: never asks while the model is answering`);
+    ws.receive({ serverContent: { turnComplete: true } });
+    const sentAsks = askCount();
     assert.equal(sentAsks, asks, `${label}: hidden phase ask sent`);
     assert.equal(callRecord.events.filter((e) => e.type === 'phase_ask').length, asks, `${label}: ask logged`);
     assert.equal(session.phase(), 'ivr', `${label}: the engine never sets the phase itself`);
+    ws.receive({ serverContent: { turnComplete: true } });
+    assert.equal(askCount(), asks, `${label}: asked once, not again on the next turnComplete`);
     session.close();
   } finally {
     console.log = realLog;
