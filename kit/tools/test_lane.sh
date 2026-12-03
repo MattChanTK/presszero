@@ -197,7 +197,7 @@ lane_allowed() {
         agent_rules.sh|check.sh|commit.sh|kit.sh|dashboard_url.sh|test_qa.sh|lane.sh) return 0 ;;
         lib.sh|mac_runner.sh|protect_main.sh|push.sh|test_lane.sh|test_worktree.sh) return 0 ;;
         test_runner_guard.sh|runner_guard.sh|test_protect_main.sh|test_protected_checkout.sh|run_kit_test.sh|test_run_kit_test.sh|kit_selftest.sh) return 0 ;;
-        test_kit_selftest.sh|worktree.sh) return 0 ;;
+        test_kit_selftest.sh|test_commit.sh|worktree.sh) return 0 ;;
         *) return 1 ;;
     esac
 }
