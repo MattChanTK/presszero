@@ -5,6 +5,7 @@ import { linearToMulawSample, synthesizeDtmfMulawChunks } from './audio.js';
 import {
   createGeminiBridge,
   createGeminiSession,
+  REPLY_NOW_TEXT,
   scrubSecretText,
 } from './gemini_bridge.js';
 import { DEFAULT_GEMINI_LIVE_MODEL } from './config.js';
@@ -147,8 +148,9 @@ assert.throws(
   session.close();
 }
 
-// set_phase human right after a person spoke lets the model answer (WHEN_IDLE); otherwise it stays SILENT.
+// set_phase human right after a person spoke sends a reply-now note; otherwise nothing.
 {
+  const record0 = record();
   const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
   const quiet = Buffer.alloc(160, 0xff).toString('base64');
   let t = 0;
@@ -156,7 +158,7 @@ assert.throws(
   twilioWs.readyState = WebSocket.OPEN;
   let ws = null;
   const session = createGeminiSession({
-    callRecord: record(),
+    callRecord: record0,
     apiKey: 'test-key',
     model: DEFAULT_GEMINI_LIVE_MODEL,
     voice: 'Charon',
@@ -180,18 +182,23 @@ assert.throws(
   };
   const phaseReply = (id) =>
     ws.sent.flatMap((m) => m.toolResponse?.functionResponses ?? []).find((row) => row.id === id);
+  const replyNotes = () =>
+    ws.sent.filter((m) => m.clientContent?.turns?.[0]?.parts?.[0]?.text === REPLY_NOW_TEXT).length;
 
   ws.receive({ toolCall: { functionCalls: [{ id: 'ph0', name: 'set_phase', args: { phase: 'human' } }] } });
   assert.equal(phaseReply('ph0').scheduling, 'SILENT', 'nobody spoke: nothing is owed, stay silent');
+  assert.equal(replyNotes(), 0, 'no reply-now note when nothing is owed');
   ws.receive({ toolCall: { functionCalls: [{ id: 'ph0b', name: 'set_phase', args: { phase: 'ivr' } }] } });
 
   push(loud, 600);
   push(quiet, 1500);
   ws.receive({ toolCall: { functionCalls: [{ id: 'ph1', name: 'set_phase', args: { phase: 'human' } }] } });
-  assert.equal(phaseReply('ph1').scheduling, 'WHEN_IDLE', 'the person is owed a reply: the model may speak');
+  assert.equal(phaseReply('ph1').scheduling, 'SILENT');
+  assert.equal(replyNotes(), 1, 'the person is owed a reply: the model is told to answer now');
 
   ws.receive({ toolCall: { functionCalls: [{ id: 'ph2', name: 'set_phase', args: { phase: 'hold' } }] } });
   assert.equal(phaseReply('ph2').scheduling, 'SILENT', 'hold stays silent');
+  assert.equal(replyNotes(), 1, 'hold sends no note');
 
   ws.receive({ toolCall: { functionCalls: [{ id: 'ph2b', name: 'set_phase', args: { phase: 'ivr' } }] } });
   push(loud, 600);
@@ -204,7 +211,11 @@ assert.throws(
       ],
     },
   });
-  assert.equal(phaseReply('ph3').scheduling, 'WHEN_IDLE', 'an ack earlier in the same batch does not hide the owed reply');
+  assert.equal(replyNotes(), 2, 'an ack earlier in the same batch does not hide the owed reply');
+  assert.ok(record0.events.some((event) => event.type === 'reply_now_note'));
+  assert.ok(record0.events.some((event) => event.type === 'tool_reply' && event.name === 'set_phase' && event.scheduling === 'SILENT'));
+  ws.receive({ serverContent: { turnComplete: true } });
+  assert.deepEqual(record0.events.filter((event) => event.type === 'model_turn').map((event) => event.spoken), [false]);
   session.close();
 }
 
