@@ -163,9 +163,9 @@ const session = createGeminiBridge({
 });
 session.start({ streamSid: 'local' });
 session.pushMulaw8k(callerMulaw8kBase64); // or session.pushPcm16k(pcm16le)
-session.playLineAudio(blindMulaw8k); // line only. Never sent to Gemini, logs, or the transcript.
-session.replyTool({ id, name, response }); // response must not carry a hard-blocked value
-session.interrupt(); // caller's barge-in: clear playback and open the caller activity
+session.playLineAudio(blindMulaw8k); // clears model audio, then the line only
+session.replyTool({ id, name, response }); // true when sent. A hard-blocked field_type throws.
+session.interrupt(); // with caller audio: cut in. With none: clear playback only.
 ```
 
 `HARD_BLOCKED_FIELDS` (`full_ssn`, `full_card_pan`, `card_cvv`, `pin`, `password`, `security_answer`, `binding_consent`) cannot be turned on through `promptFields`, `askLiveKeys`, or `fieldOverrides`. `counters()` reports audio batches sent, input transcriptions, model audio frames, and turnComplete. Error text has keys and credential URLs removed before it is logged. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

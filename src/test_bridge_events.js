@@ -213,7 +213,7 @@ assert.throws(
       modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
     },
   });
-  assert.ok(events.some((event) => event.type === 'counters' && event.modelAudioFrames >= 1));
+  assert.ok(session.counters().modelAudioFrames >= 1);
   assert.equal(played.length, 1);
 
   ws.receive({ serverContent: { turnComplete: true } });
@@ -271,6 +271,245 @@ assert.throws(
   ws.close(1007, Buffer.from(`key=${secret}`));
   assert.ok(callRecord.errors.some((error) => error.code === 1007 && !String(error.message).includes(secret)));
   assert.ok(events.some((event) => event.type === 'error' && event.code === 1007));
+  session.close();
+}
+
+assert.throws(
+  () =>
+    createGeminiSession({
+      callRecord: record(),
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      extraTools: [{ name: 'send_dtmf', description: 'nope' }],
+      createWebSocket: () => {
+        throw new Error('socket should not open');
+      },
+    }),
+  /collides with a built-in/
+);
+
+// A bare interrupt only clears playback. It does not open an empty activity or apologize.
+{
+  const twilioWs = new MockWS();
+  twilioWs.readyState = WebSocket.OPEN;
+  let ws = null;
+  const session = createGeminiSession({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    bargeIn: false,
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_INT', callSid: 'CA_INT' } });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  session.interrupt();
+  assert.equal(twilioWs.sent.filter((message) => message.event === 'clear').length, 1);
+  assert.equal(ws.sent.filter((message) => message.realtimeInput?.activityStart).length, 0);
+  assert.equal(ws.sent.filter((message) => message.clientContent).length, 0);
+  session.close();
+}
+
+// field_type naming a hard-blocked field is rejected, value and all.
+{
+  let ws = null;
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    onToolCall: () => ({ defer: true }),
+    extraTools: [{ name: 'request_user_input', description: 'ask', parameters: { type: 'OBJECT', properties: {} } }],
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({ toolCall: { functionCalls: [{ id: 'p1', name: 'request_user_input', args: { field_type: 'zip' } }] } });
+  assert.throws(
+    () => session.replyTool({ id: 'p1', name: 'request_user_input', response: { field_type: 'pin', value: pinValue } }),
+    (err) => {
+      assert.match(err.message, /pin/);
+      assert.equal(err.message.includes(pinValue), false);
+      return true;
+    }
+  );
+  assert.equal(JSON.stringify(ws.sent).includes(pinValue), false);
+  session.close();
+}
+
+// Fresh reconnect drops a deferred reply. Resume queues it until setupComplete.
+{
+  const fresh = [];
+  let freshWs = null;
+  const freshEvents = [];
+  const freshSession = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    onEvent: (event) => freshEvents.push(event),
+    onToolCall: (call) => (call.name === 'transfer_to_user' ? { defer: true } : undefined),
+    extraTools: [{ name: 'transfer_to_user', description: 'hand off', parameters: { type: 'OBJECT', properties: {} } }],
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      freshWs = new MockWS();
+      fresh.push(freshWs);
+      return freshWs;
+    },
+  });
+  freshSession.start({ streamSid: 'local' });
+  freshWs.open();
+  freshWs.receive({ setupComplete: {} });
+  freshWs.receive({ toolCall: { functionCalls: [{ id: 't1', name: 'transfer_to_user', args: { rep_name: 'Sam' } }] } });
+  freshWs.close(1011, Buffer.from('unavailable'));
+  assert.equal(fresh.length, 2);
+  assert.equal(
+    freshSession.replyTool({ id: 't1', name: 'transfer_to_user', response: { status: 'alerting_user' } }),
+    false
+  );
+  assert.ok(freshEvents.some((event) => event.type === 'tool_cancelled' && event.id === 't1'));
+  assert.equal(JSON.stringify(fresh[0].sent).includes('alerting_user'), false);
+  assert.equal(JSON.stringify(fresh[1].sent).includes('alerting_user'), false);
+  freshSession.close();
+
+  const resumed = [];
+  let resumeWs = null;
+  const resumeEvents = [];
+  const resumeSession = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    onEvent: (event) => resumeEvents.push(event),
+    onToolCall: (call) => (call.name === 'transfer_to_user' ? { defer: true } : undefined),
+    extraTools: [{ name: 'transfer_to_user', description: 'hand off', parameters: { type: 'OBJECT', properties: {} } }],
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      resumeWs = new MockWS();
+      resumed.push(resumeWs);
+      return resumeWs;
+    },
+  });
+  resumeSession.start({ streamSid: 'local' });
+  resumeWs.open();
+  resumeWs.receive({ setupComplete: {} });
+  resumeWs.receive({ sessionResumptionUpdate: { resumable: true, newHandle: 'h1' } });
+  resumeWs.receive({ toolCall: { functionCalls: [{ id: 't1', name: 'transfer_to_user', args: { rep_name: 'Sam' } }] } });
+  resumeWs.close(1006, Buffer.from('away'));
+  assert.equal(resumed.length, 2);
+  assert.equal(
+    resumeSession.replyTool({ id: 't1', name: 'transfer_to_user', response: { status: 'alerting_user' } }),
+    false
+  );
+  assert.ok(resumeEvents.some((event) => event.type === 'tool_reply' && event.queued === true && event.id === 't1'));
+  resumed[1].open();
+  resumed[1].receive({ setupComplete: {} });
+  assert.ok(
+    resumed[1].sent.some((message) => message.toolResponse?.functionResponses?.some((row) => row.id === 't1')),
+    'resume sends the queued tool result after setup'
+  );
+  resumeSession.close();
+}
+
+// Blind playback clears model audio and caller echo during the clip is not a Gemini turn.
+{
+  let t = 0;
+  const trace = [];
+  let ws = null;
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const clip = Buffer.alloc(3200, linearToMulawSample(5000)).toString('base64');
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    bargeIn: false,
+    now: () => t,
+    transport: {
+      sendAudio(payload) {
+        trace.push(['audio', payload]);
+      },
+      clear() {
+        trace.push(['clear']);
+      },
+      isOpen: () => true,
+    },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  const before = ws.sent.filter((message) => message.realtimeInput?.audio).length;
+  session.playLineAudio(clip);
+  assert.deepEqual(trace[0], ['clear']);
+  assert.equal(trace[1][0], 'audio');
+  for (let i = 0; i < 10; i++) {
+    t += 20;
+    session.pushMulaw8k(loud);
+  }
+  assert.equal(ws.sent.filter((message) => message.realtimeInput?.activityStart).length, 0);
+  assert.equal(ws.sent.filter((message) => message.realtimeInput?.audio).length, before);
+  session.close();
+}
+
+// A deferred tool holds off a check-in.
+{
+  let t = 0;
+  let ws = null;
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const session = createGeminiSession({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    theirSilenceMs: 40,
+    modelBusyWindowMs: 0,
+    probeAfterMs: 60000,
+    now: () => t,
+    onToolCall: (call) => (call.name === 'transfer_to_user' ? { defer: true } : undefined),
+    extraTools: [{ name: 'transfer_to_user', description: 'hand off', parameters: { type: 'OBJECT', properties: {} } }],
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  const twilioWs = new MockWS();
+  twilioWs.readyState = WebSocket.OPEN;
+  session.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_HOLD', callSid: 'CA_HOLD' } });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  ws.receive({ serverContent: { turnComplete: true } });
+  ws.receive({ toolCall: { functionCalls: [{ id: 't9', name: 'transfer_to_user', args: {} }] } });
+  t += 500;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(ws.sent.filter((message) => message.clientContent).length, 0, 'deferred tool blocks the check-in');
   session.close();
 }
 

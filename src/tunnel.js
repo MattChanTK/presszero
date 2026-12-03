@@ -24,16 +24,41 @@ export async function waitForTunnelReady(publicUrl, { timeoutMs = 25000, fetchIm
 }
 
 export function startNamedCloudflaredTunnel(token, spawnImpl = spawn) {
-  const proc = spawnImpl('cloudflared', ['tunnel', '--no-autoupdate', 'run', '--token', token], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  proc.stderr.on('data', (d) => {
-    const line = d.toString().split(token).join('[redacted]').trim();
-    if (line.includes('ERR') || line.includes('failed')) {
-      console.error(`[cloudflared] ${line}`);
+  return new Promise((resolve, reject) => {
+    let proc;
+    try {
+      proc = spawnImpl('cloudflared', ['tunnel', '--no-autoupdate', 'run', '--token', token], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      reject(new Error(`Failed to start cloudflared (${err.message}). Install cloudflared or set PUBLIC_URL in .env.`));
+      return;
     }
+    const scrub = (chunk) => chunk.toString().split(token).join('[redacted]').trim();
+    if (proc.stdout) proc.stdout.on('data', () => {});
+    if (proc.stderr) {
+      proc.stderr.on('data', (d) => {
+        const line = scrub(d);
+        if (line.includes('ERR') || line.includes('failed')) {
+          console.error(`[cloudflared] ${line}`);
+        }
+      });
+    }
+    let settled = false;
+    proc.on('error', (err) => {
+      if (settled) {
+        console.error(`[cloudflared] ${scrub(err.message || 'tunnel process error')}`);
+        return;
+      }
+      settled = true;
+      reject(new Error(`Failed to start cloudflared (${err.message}). Install cloudflared or set PUBLIC_URL in .env.`));
+    });
+    proc.on('spawn', () => {
+      if (settled) return;
+      settled = true;
+      resolve({ proc });
+    });
   });
-  return { proc };
 }
 
 export function startLocalhostRunTunnel(port, spawnImpl = spawn) {
@@ -135,7 +160,8 @@ export async function startPublicTunnel({
   let proc = null;
   if (url && tunnelToken) {
     log(`Starting local server on port ${port} + Named Cloudflare Tunnel (${url})...`);
-    proc = startNamedCloudflaredTunnel(tunnelToken, spawnImpl).proc;
+    const named = await startNamedCloudflaredTunnel(tunnelToken, spawnImpl);
+    proc = named.proc;
   } else if (!url) {
     log(`Starting local server on port ${port} + Cloudflare Quick Tunnel...`);
     try {

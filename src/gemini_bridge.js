@@ -3,6 +3,7 @@ import {
   twilioMulaw8kToGeminiPcm16k,
   geminiPcm24kToTwilioMulaw8k,
   synthesizeDtmfMulawChunks,
+  decodeMulaw,
 } from './audio.js';
 import { DEFAULT_GEMINI_LANGUAGE } from './config.js';
 import {
@@ -11,6 +12,9 @@ import {
   LIVENESS_DEFAULTS,
   MID_SENTENCE_WAKE_TEXT,
 } from './liveness.js';
+
+const BUILTIN_TOOL_NAMES = ['send_dtmf', 'set_speaker_name', 'ack', 'set_phase', 'end_call'];
+const COUNTER_EMIT_MS = 1000;
 
 const GEMINI_LIVE_WS_URL =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -86,6 +90,8 @@ export function assertNoHardBlockedOverride({
   }
 }
 
+const FIELD_NAME_KEYS = new Set(['field_type', 'field', 'field_key', 'key']);
+
 /** A tool result must not carry a hard-blocked value into Gemini. Names the key only. */
 export function assertNoHardBlockedValues(value, seen = new Set()) {
   if (!value || typeof value !== 'object') return;
@@ -96,8 +102,12 @@ export function assertNoHardBlockedValues(value, seen = new Set()) {
     return;
   }
   for (const [key, item] of Object.entries(value)) {
+    const normalized = normalizeFieldKey(key);
     if (isHardBlocked(key) && item != null && item !== '') {
-      throw new Error(`hard-blocked field cannot be sent: ${normalizeFieldKey(key)}`);
+      throw new Error(`hard-blocked field cannot be sent: ${normalized}`);
+    }
+    if (FIELD_NAME_KEYS.has(normalized) && typeof item === 'string' && isHardBlocked(item)) {
+      throw new Error(`hard-blocked field cannot be sent: ${normalizeFieldKey(item)}`);
     }
     assertNoHardBlockedValues(item, seen);
   }
@@ -414,6 +424,13 @@ export function createGeminiSession({
       : '';
   const sessionContext = [callRecord.context || '', allowedPromptContext].filter(Boolean).join('\n\n');
   const extraToolDeclarations = Array.isArray(extraTools) ? extraTools.filter((tool) => tool && tool.name) : [];
+  const toolNames = new Set(BUILTIN_TOOL_NAMES);
+  for (const tool of extraToolDeclarations) {
+    if (toolNames.has(tool.name)) {
+      throw new Error(`extra tool name collides with a built-in: ${tool.name}`);
+    }
+    toolNames.add(tool.name);
+  }
   callRecord.events = callRecord.events || [];
   callRecord.errors = callRecord.errors || [];
   callRecord.transcript = callRecord.transcript || [];
@@ -519,6 +536,13 @@ export function createGeminiSession({
   let pcmBatch = [];
   let pendingPcmFrames = [];
   let toolCallInFlight = false;
+  // Tool calls the client will answer later. Kept until replyTool sends, or cancelled on a fresh session.
+  const deferredById = new Map();
+  const queuedReplies = new Map();
+  let sessionGeneration = 0;
+  // 'resume' keeps deferred ids. 'fresh' drops them. null while a session is ready.
+  let reconnectPlan = null;
+  const toolPendingNow = () => toolCallInFlight || deferredById.size > 0;
   let speakFirstTimer = null;
   let speakFirstTriggered = false;
   let greetArmedAt = null;
@@ -605,7 +629,11 @@ export function createGeminiSession({
     } catch {}
   };
 
-  const emitCounters = () => {
+  let lastCounterEmitAt = 0;
+  const emitCounters = ({ force = false } = {}) => {
+    const at = now();
+    if (!force && lastCounterEmitAt !== 0 && at - lastCounterEmitAt < COUNTER_EMIT_MS) return;
+    lastCounterEmitAt = at;
     emitEvent({
       type: 'counters',
       audioBatchesSent: stats.audioBatchesSent,
@@ -759,12 +787,12 @@ export function createGeminiSession({
   const sendOnWs = (targetWs, obj) => {
     if (targetWs && targetWs.readyState === WebSocket.OPEN) {
       targetWs.send(JSON.stringify(obj));
+      return true;
     }
+    return false;
   };
 
-  const sendToGemini = (obj) => {
-    sendOnWs(geminiWs, obj);
-  };
+  const sendToGemini = (obj) => sendOnWs(geminiWs, obj);
 
   const silentToolResult = (fn, response) => ({
     id: fn.id,
@@ -861,7 +889,7 @@ export function createGeminiSession({
     if (decision.backoffMs > 0) {
       reconnecting = true;
       geminiReady = false;
-      live.setRuntime({ geminiReady: false, reconnecting: true, hangupPending, toolPending: toolCallInFlight });
+      live.setRuntime({ geminiReady: false, reconnecting: true, hangupPending, toolPending: toolPendingNow() });
       reconnectTimer = setTimeout(start, decision.backoffMs);
       if (typeof reconnectTimer.unref === 'function') reconnectTimer.unref();
       return;
@@ -1088,15 +1116,20 @@ export function createGeminiSession({
 
   let outboundRms = 0;
   let outboundRmsAt = 0;
+  // Local line audio (blind DTMF / TTS) plus the echo tail. Caller frames in this window are not a turn.
+  let lineAudioUntilMs = 0;
+
+  const lineAudible = (at) => lineAudioUntilMs > at;
 
   const botIsAudible = (at) => {
-    if (modelAudioThisTurn) return true;
+    if (modelAudioThisTurn || lineAudible(at)) return true;
     if (lastBotAudioAtMs == null) return false;
     return at - lastBotAudioAtMs < ECHO_TAIL_MS;
   };
 
   const speechThreshold = (at) => {
     if (!botIsAudible(at) || outboundRms <= 0) return speechRmsThreshold;
+    if (lineAudible(at)) return Math.max(speechRmsThreshold, outboundRms * ECHO_COUPLING);
     const level = modelAudioThisTurn
       ? outboundRms
       : Math.max(0, at - outboundRmsAt) >= ECHO_TAIL_MS
@@ -1220,6 +1253,15 @@ export function createGeminiSession({
 
   const onCallerFrame = (pcmBuf) => {
     const at = now();
+    if (lineAudible(at)) {
+      speechActive = false;
+      speechStartedAt = null;
+      lastSpeechAt = null;
+      bargeLeadIn.length = 0;
+      if (activityOpen) closeActivity('line_audio');
+      clearBargeFlags();
+      return;
+    }
     const rms = computePcm16Rms(pcmBuf);
     const loud = rms >= speechThreshold(at);
     const audible = botIsAudible(at);
@@ -1344,22 +1386,103 @@ export function createGeminiSession({
   };
 
   const playLineAudio = (mulaw8kBase64) => {
-    if (!mulaw8kBase64 || closed) return;
+    if (!mulaw8kBase64 || closed || !lineOpen()) return;
+    sendTwilioClear();
+    const raw = Buffer.from(mulaw8kBase64, 'base64');
+    const pcm = decodeMulaw(raw);
+    outboundRms = Math.max(outboundRms, computePcm16Rms(pcm));
+    outboundRmsAt = now();
+    const durMs = Math.max(20, Math.ceil(raw.length / 8));
+    const until = now() + durMs + ECHO_TAIL_MS;
+    if (until > lineAudioUntilMs) lineAudioUntilMs = until;
+    lastBotAudioAtMs = now();
+    speechActive = false;
+    speechStartedAt = null;
+    lastSpeechAt = null;
+    bargeLeadIn.length = 0;
+    if (activityOpen) closeActivity('line_audio');
+    clearBargeFlags();
     emitAudio(mulaw8kBase64);
+    cancelGreet();
   };
 
   const interrupt = () => {
     if (closed) return;
+    cancelGreet();
+    const hasCallerAudio = speechActive || bargeLeadIn.length > 0;
+    if (!hasCallerAudio) {
+      sendTwilioClear();
+      logVad('barge_clear', { reason: 'orchestrator' });
+      return;
+    }
     if (!bargeDetectedAt) bargeDetectedAt = now();
+    if (!speechActive && bargeSpeechDur <= 0) bargeSpeechDur = bargeLeadIn.length * 20;
     bargeCleared = false;
     commitBargeClear('orchestrator');
   };
 
+  const syncToolRuntime = () => {
+    live.setRuntime({
+      toolPending: toolPendingNow(),
+      hangupPending,
+      reconnecting,
+      geminiReady,
+    });
+  };
+
+  const cancelDeferred = (reason) => {
+    for (const [id, pending] of deferredById) {
+      emitEvent({ type: 'tool_cancelled', id, name: pending.name, reason });
+    }
+    deferredById.clear();
+    queuedReplies.clear();
+    syncToolRuntime();
+  };
+
+  const sendToolRow = (row) => {
+    if (!geminiReady) return false;
+    return sendToGemini({ toolResponse: { functionResponses: [row] } });
+  };
+
+  const flushQueuedReplies = () => {
+    for (const [id, row] of queuedReplies) {
+      const pending = deferredById.get(id);
+      if (!pending || pending.generation !== sessionGeneration) {
+        queuedReplies.delete(id);
+        continue;
+      }
+      if (!sendToolRow(row)) continue;
+      queuedReplies.delete(id);
+      deferredById.delete(id);
+    }
+    syncToolRuntime();
+  };
+
   const replyTool = ({ id, name, response, scheduling } = {}) => {
     assertNoHardBlockedValues(response);
-    const row = { id, name, response };
+    const pending = deferredById.get(id);
+    if (!pending) {
+      emitEvent({ type: 'tool_cancelled', id, name: name || '', reason: 'unknown' });
+      return false;
+    }
+    const row = { id, name: name || pending.name, response };
     if (scheduling) row.scheduling = scheduling;
-    sendToGemini({ toolResponse: { functionResponses: [row] } });
+    if (pending.generation !== sessionGeneration || reconnectPlan === 'fresh') {
+      deferredById.delete(id);
+      queuedReplies.delete(id);
+      emitEvent({ type: 'tool_cancelled', id, name: pending.name, reason: 'fresh_session' });
+      syncToolRuntime();
+      return false;
+    }
+    if (sendToolRow(row)) {
+      deferredById.delete(id);
+      queuedReplies.delete(id);
+      syncToolRuntime();
+      return true;
+    }
+    queuedReplies.set(id, row);
+    emitEvent({ type: 'tool_reply', id, name: row.name, sent: false, queued: true });
+    return false;
   };
 
   // Twilio stays up across cleanup(). Call this before cleanup when Gemini cannot be brought back.
@@ -1409,7 +1532,7 @@ export function createGeminiSession({
   };
 
   function modelTurnOpen() {
-    return modelAudioThisTurn || aiTurnInProgress || toolCallInFlight;
+    return modelAudioThisTurn || aiTurnInProgress || toolPendingNow();
   }
 
   function finishGoAwayHandover() {
@@ -1425,7 +1548,7 @@ export function createGeminiSession({
     pendingMidSentence = cutOff;
     geminiReady = false;
     reconnecting = true;
-    live.setRuntime({ geminiReady: false, reconnecting: true, hangupPending, toolPending: toolCallInFlight });
+    live.setRuntime({ geminiReady: false, reconnecting: true, hangupPending, toolPending: toolPendingNow() });
     if (pcmBatch.length) pendingPcmFrames.push(...pcmBatch.splice(0, pcmBatch.length));
     while (pendingPcmFrames.length > maxPendingFrames) pendingPcmFrames.shift();
     geminiWs = null;
@@ -1534,6 +1657,10 @@ export function createGeminiSession({
 
   function connectGemini({ mode = 'initial' } = {}) {
     if (closed) return;
+    if (mode === 'fresh') {
+      sessionGeneration += 1;
+      cancelDeferred('fresh_session');
+    }
     if (mode !== 'initial') resetVad('reconnect');
     geminiReady = false;
     emitState();
@@ -1713,7 +1840,9 @@ export function createGeminiSession({
         goAwayDone = false;
         geminiReady = true;
         reconnecting = false;
-        live.setRuntime({ geminiReady: true, reconnecting: false, hangupPending, toolPending: toolCallInFlight });
+        reconnectPlan = null;
+        if (mode === 'resume') flushQueuedReplies();
+        live.setRuntime({ geminiReady: true, reconnecting: false, hangupPending, toolPending: toolPendingNow() });
         live.noteReady();
         drainLiveness();
         const label = mode === 'fresh' ? 'reconnected_fresh' : mode === 'resume' ? 'resumed' : 'ready';
@@ -1763,7 +1892,7 @@ export function createGeminiSession({
         if (sc.inputTranscription?.text) {
           stats.inputTranscriptionCount++;
           stats.lastInputTranscriptionAt = stats.lastServerContentAt;
-          emitCounters();
+          emitCounters({ force: true });
           lastInputTranscriptAt = now();
           const themKind = classifyNonSpeech(sc.inputTranscription.text);
           if (hangupPending && themKind !== 'silence') {
@@ -1830,7 +1959,7 @@ export function createGeminiSession({
 
         if (sc.turnComplete) {
           stats.turnCompleteCount++;
-          emitCounters();
+          emitCounters({ force: true });
           const spoken = modelAudioThisTurn;
           flushTurn();
           modelAudioThisTurn = false;
@@ -1870,7 +1999,10 @@ export function createGeminiSession({
                 responses.push({ id: fn.id, name: fn.name, response: { error: 'tool handler failed' } });
                 continue;
               }
-              if (decision && decision.defer) continue;
+              if (decision && decision.defer) {
+                deferredById.set(fn.id, { name: fn.name, generation: sessionGeneration });
+                continue;
+              }
               if (decision && Object.prototype.hasOwnProperty.call(decision, 'response')) {
                 try {
                   assertNoHardBlockedValues(decision.response);
@@ -1965,7 +2097,7 @@ export function createGeminiSession({
           if (responses.length > 0) sendOnWs(ws, { toolResponse: { functionResponses: responses } });
         } finally {
           toolCallInFlight = false;
-          live.setRuntime({ toolPending: false, hangupPending, reconnecting, geminiReady });
+          live.setRuntime({ toolPending: toolPendingNow(), hangupPending, reconnecting, geminiReady });
           drainLiveness();
           flushPendingAudio();
         }
@@ -2013,7 +2145,11 @@ export function createGeminiSession({
         });
         notifyUpdate();
         if (decision.action === 'reconnect') pendingMidSentence = cutOff;
-        if (mode === 'fresh') resumptionHandle = null;
+        reconnectPlan = mode === 'resume' ? 'resume' : 'fresh';
+        if (mode === 'fresh') {
+          resumptionHandle = null;
+          cancelDeferred('fresh_session');
+        }
         console.log(
           `[CALL ${callRecord.callId}] Gemini reconnect (${recovery}, failures ${decision.failuresInWindow})...`
         );
@@ -2059,7 +2195,7 @@ export function createGeminiSession({
   livenessTimer = setInterval(() => {
     if (closed) return;
     live.setRuntime({
-      toolPending: toolCallInFlight,
+      toolPending: toolPendingNow(),
       hangupPending,
       reconnecting,
       geminiReady,
@@ -2072,6 +2208,7 @@ export function createGeminiSession({
   // Caller audio after the empty-frame stat bump. Twilio media and pushPcm16k share this.
   const ingestCallerPcm = (pcmBuf) => {
     onCallerFrame(pcmBuf);
+    if (lineAudible(now())) return;
     if (!geminiReady || toolCallInFlight) {
       if (pendingPcmFrames.length >= maxPendingFrames) {
         pendingPcmFrames.shift();

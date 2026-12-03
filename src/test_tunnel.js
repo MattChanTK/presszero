@@ -27,6 +27,7 @@ const token = 'tunnel-token-value';
       assert.equal(cmd, 'cloudflared');
       assert.ok(args.includes('--token'));
       assert.ok(args.includes(token));
+      queueMicrotask(() => proc.emit('spawn'));
       return proc;
     },
   });
@@ -109,6 +110,22 @@ const token = 'tunnel-token-value';
   assert.equal(tunnel.url, 'https://abc.lhr.life');
   assert.equal(tunnel.proc, ssh);
   assert.match(warns.join('\n'), /localhost\.run/);
+}
+
+{
+  const proc = fakeProc();
+  const pending = startPublicTunnel({
+    port: 8787,
+    publicUrl: 'https://calls.example.test',
+    tunnelToken: token,
+    log: () => {},
+    warn: () => {},
+    spawnImpl: () => {
+      queueMicrotask(() => proc.emit('error', new Error('not found')));
+      return proc;
+    },
+  });
+  await assert.rejects(pending, /Failed to start cloudflared/);
 }
 
 console.log('Tunnel autostart passed.');

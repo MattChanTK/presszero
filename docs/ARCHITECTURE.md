@@ -21,7 +21,7 @@ The session returns `start({ streamSid })`, `pushMulaw8k`, `pushPcm16k`, `playLi
 
 Server VAD stays off. Local RMS still sends `activityStart` / `activityEnd` (`ACTIVITY_END_SILENCE_MS` 400). The 2s greet and liveness probes stay inside the bridge.
 
-`bargeIn` defaults to `true` (the CLI). `false` means the caller owns the 1 second sustain and 0.5 second grace. Talk-over does not clear playback. Call `interrupt()` when the caller decides to cut in.
+`bargeIn` defaults to `true` (the CLI). `false` means the client owns the 1 second sustain and 0.5 second grace. Talk-over does not clear playback. `interrupt()` with caller audio open cuts in. `interrupt()` with no local speech only clears playback and does not send a hidden turn.
 
 `onEvent(event)`:
 
@@ -34,10 +34,10 @@ Server VAD stays off. Local RMS still sends `activityStart` / `activityEnd` (`AC
 | `error` | `message.error`, socket errors, and non-1000 close codes. `message` and `code` are scrubbed |
 | `counters` | `audioBatchesSent`, `inputTranscriptions`, `modelAudioFrames`, `turnComplete` |
 
-`extraTools` adds function declarations. `onToolCall({ id, name, args })` returns `{ defer: true }` to answer later with `replyTool`, or `{ response, scheduling }` to answer now. Return nothing and a built-in tool (`send_dtmf`, `set_phase`, `ack`, `set_speaker_name`, `end_call`) runs as in the CLI.
+`extraTools` adds function declarations. A name that matches a built-in throws at startup. `onToolCall({ id, name, args })` returns `{ defer: true }` to answer later with `replyTool`, or `{ response, scheduling }` to answer now. Return nothing and a built-in tool (`send_dtmf`, `set_phase`, `ack`, `set_speaker_name`, `end_call`) runs as in the CLI. `replyTool` returns `true` when the result was written to the open socket. A resume reconnect queues it until `setupComplete`. A fresh session drops it and emits `tool_cancelled`. While a deferred call is open, liveness probes stay off. `counters` events are at most once a second, plus `turnComplete` and each input transcription. `counters()` always returns the current numbers.
 
 ## Secrets
 
 `HARD_BLOCKED_FIELDS` cannot be enabled by `promptFields`, `askLiveKeys`, or `fieldOverrides`. When `blockedKeys` is passed it must list every hard-blocked field. Errors name the key, not the value.
 
-`playLineAudio` writes μ-law to the transport only. A blind DTMF or local TTS value does not go to Gemini, the call log, or the transcript. `replyTool` throws if the response object contains a hard-blocked value, and it does not store that response on the call record.
+`playLineAudio` clears queued model audio, then writes μ-law to the transport only. Caller frames during that clip and its echo tail are not a turn and are not sent to Gemini. A blind DTMF or local TTS value does not go to Gemini, the call log, or the transcript. `replyTool` throws if the response carries a hard-blocked key, or a `field_type` / `field` / `field_key` / `key` whose value is a hard-blocked name. It does not store that response on the call record.
