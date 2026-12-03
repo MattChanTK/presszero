@@ -464,4 +464,18 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   assert.equal(open.stats.reconnects, 0);
 }
 
+// silenceCheckIns off: the embedding app owns silence and end of call. Reply-owed probes still run.
+{
+  const quiet = harness({ silenceCheckIns: false });
+  quiet.live.onTurnComplete({ spoken: true });
+  let acted = [];
+  for (let i = 0; i < 20; i++) acted = acted.concat(quiet.jump(6000).actions);
+  assert.equal(acted.some((a) => a.type === 'check_in' || a.type === 'end_politely'), false, 'no check-in, no polite end');
+
+  const owed = harness({ silenceCheckIns: false });
+  finishCaller(owed.live, owed.jump);
+  const step = owed.jump(6000);
+  assert.equal(step.actions.some((a) => a.type === 'probe' && a.kind === 'reply_owed'), true, 'reply-owed probe still runs');
+}
+
 console.log('All liveness tests passed!');

@@ -17,7 +17,9 @@ Node 20 ESM. Install with `github:MattChanTK/presszero#<tag or sha>`. No npm pub
 
 `createGeminiBridge({ transport, ... })` needs `transport.sendAudio(mulaw8kBase64)`. Optional: `clear`, `mark(name)`, `isOpen`.
 
-The session returns `start({ streamSid })`, `pushMulaw8k`, `pushPcm16k`, `playLineAudio`, `interrupt`, `replyTool`, `counters`, `markPlayed`, `stop`, `close`, `isReady`.
+The session returns `start({ streamSid })`, `pushMulaw8k`, `pushPcm16k`, `playLineAudio`, `interrupt`, `replyTool`, `sendHiddenTurn`, `setPhase`, `phase`, `counters`, `markPlayed`, `stop`, `close`, `isReady`.
+
+For an app that owns the call: `systemInstruction` may be a function `({ resumeTranscript, phase, resuming })` called on every connect, so the app has one prompt and a reconnect still carries the conversation. `phase` is always the live phase. If the function throws or returns no text, the engine emits an `error` event with source `app` and uses the built-in prompt for that connect. `silenceCheckIns: false` turns off the quiet-line check-ins and the polite end; the app decides when the call ends. The farewell fallback still calls `onHangupRequested` when the model says goodbye, so that app must treat `onHangupRequested` as advice, not as a hangup. `logTranscripts: false` keeps spoken words out of the console. `sendHiddenTurn(text)` gives the model an app note (false when the session is not ready). The note enters the model's context, so it must never hold a hard-blocked field, a blind DTMF value or a local TTS value. `setPhase(name)` and `phase()` share ivr/hold/human with the app.
 
 Server VAD stays off. Local RMS still sends `activityStart` / `activityEnd` (`ACTIVITY_END_SILENCE_MS` 400). The 2s greet and liveness probes stay inside the bridge.
 

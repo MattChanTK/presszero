@@ -598,4 +598,132 @@ assert.throws(
   session.close();
 }
 
+// App hooks: a prompt function per connect, hidden turns, shared phase, quiet console.
+{
+  const events = [];
+  const prompts = [];
+  let ws = null;
+  const printed = [];
+  const realLog = console.log;
+  console.log = (...args) => printed.push(args.join(' '));
+  try {
+    const session = createGeminiBridge({
+      callRecord: record(),
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      logTranscripts: false,
+      silenceCheckIns: false,
+      systemInstruction: (info) => {
+        prompts.push(info);
+        return `APP PROMPT resuming=${info.resuming}`;
+      },
+      onEvent: (event) => events.push(event),
+      transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+      createWebSocket: () => {
+        ws = new MockWS();
+        return ws;
+      },
+    });
+    session.start({ streamSid: 'local' });
+    assert.equal(session.sendHiddenTurn('too early'), false, 'not ready yet');
+    ws.open();
+    assert.equal(ws.sent[0].setup.systemInstruction.parts[0].text, 'APP PROMPT resuming=false');
+    assert.deepEqual(prompts[0], { resumeTranscript: '', phase: 'ivr', resuming: false });
+    ws.receive({ setupComplete: {} });
+
+    assert.equal(session.sendHiddenTurn('note from the app'), true);
+    assert.equal(ws.sent.at(-1).clientContent.turns[0].parts[0].text, 'note from the app');
+    assert.equal(session.sendHiddenTurn(''), false);
+
+    assert.equal(session.phase(), 'ivr');
+    assert.equal(session.setPhase('human'), true);
+    assert.equal(session.phase(), 'human');
+    assert.ok(events.some((event) => event.type === 'state' && event.phase === 'human'));
+    assert.equal(session.setPhase('nonsense'), false);
+    assert.equal(session.phase(), 'human');
+
+    ws.receive({ serverContent: { inputTranscription: { text: 'my account number is spoken here' } } });
+    ws.receive({ serverContent: { turnComplete: true } });
+    assert.ok(events.some((event) => event.type === 'transcript' && !event.partial && /account number/.test(event.text)));
+    assert.equal(printed.some((line) => /account number/.test(line)), false, 'spoken words stay out of the console');
+    session.close();
+  } finally {
+    console.log = realLog;
+  }
+}
+
+// Prompt function on a fresh reconnect: resuming, the live phase, and the conversation so far.
+{
+  const sockets = [];
+  const prompts = [];
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    logTranscripts: false,
+    systemInstruction: (info) => {
+      prompts.push(info);
+      return `APP PROMPT\n${info.resumeTranscript}`;
+    },
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      const ws = new MockWS();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  sockets[0].open();
+  sockets[0].receive({ setupComplete: {} });
+  assert.equal(session.setPhase('human'), true);
+  sockets[0].receive({ serverContent: { inputTranscription: { text: 'Pizza please' }, turnComplete: true } });
+  sockets[0].close(1007, Buffer.from('CONTENT_TYPE_AUDIO'));
+  assert.equal(sockets.length, 2, '1007 opens a fresh session');
+  sockets[1].open();
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].resuming, true);
+  assert.equal(prompts[1].phase, 'human');
+  assert.match(prompts[1].resumeTranscript, /Pizza please/);
+  assert.match(sockets[1].sent[0].setup.systemInstruction.parts[0].text, /^APP PROMPT\n[\s\S]*Pizza please/);
+  session.close();
+}
+
+// A prompt function that returns '' or throws: no uncaught exception, an error event, the built-in prompt.
+for (const broken of [() => '', () => { throw new Error('boom'); }]) {
+  const events = [];
+  let ws = null;
+  const callRecord = record();
+  const realError = console.error;
+  console.error = () => {};
+  try {
+    const session = createGeminiBridge({
+      callRecord,
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      systemInstruction: broken,
+      onEvent: (event) => events.push(event),
+      transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+      createWebSocket: () => {
+        ws = new MockWS();
+        return ws;
+      },
+    });
+    session.start({ streamSid: 'local' });
+    assert.doesNotThrow(() => ws.open());
+    assert.match(ws.sent[0].setup.systemInstruction.parts[0].text, /## Call Goal/, 'built-in prompt is used');
+    assert.ok(events.some((event) => event.type === 'error' && event.source === 'app'));
+    assert.ok(callRecord.errors.some((row) => row.source === 'app'));
+    assert.equal(JSON.stringify(events).includes('boom'), false, 'the thrown message is not passed on');
+    session.close();
+  } finally {
+    console.error = realError;
+  }
+}
+
 console.log('Bridge events and barge-in off passed.');
