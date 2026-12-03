@@ -147,6 +147,50 @@ assert.throws(
   session.close();
 }
 
+// set_phase human right after a person spoke lets the model answer (WHEN_IDLE); otherwise it stays SILENT.
+{
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const quiet = Buffer.alloc(160, 0xff).toString('base64');
+  let t = 0;
+  const twilioWs = new MockWS();
+  twilioWs.readyState = WebSocket.OPEN;
+  let ws = null;
+  const session = createGeminiSession({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    bargeIn: false,
+    now: () => t,
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_PH', callSid: 'CA_PH' } });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  const push = (payload, ms) => {
+    for (let i = 0; i < Math.max(1, Math.round(ms / 20)); i++) {
+      t += 20;
+      twilioWs.receive({ event: 'media', media: { payload } });
+    }
+  };
+  const phaseReply = (id) =>
+    ws.sent.flatMap((m) => m.toolResponse?.functionResponses ?? []).find((row) => row.id === id);
+
+  push(loud, 600);
+  push(quiet, 1500);
+  ws.receive({ toolCall: { functionCalls: [{ id: 'ph1', name: 'set_phase', args: { phase: 'human' } }] } });
+  assert.equal(phaseReply('ph1').scheduling, 'WHEN_IDLE', 'the person is owed a reply: the model may speak');
+
+  ws.receive({ toolCall: { functionCalls: [{ id: 'ph2', name: 'set_phase', args: { phase: 'hold' } }] } });
+  assert.equal(phaseReply('ph2').scheduling, 'SILENT', 'hold stays silent');
+  session.close();
+}
+
 // Events: live transcript, state, tools, setup, scrubbed errors, counters. Blind audio stays off Gemini.
 {
   const events = [];

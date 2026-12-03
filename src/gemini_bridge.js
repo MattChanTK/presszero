@@ -2120,12 +2120,14 @@ export function createGeminiSession({
               callRecord.phase = live.phase();
               emitState();
               console.log(`[TOOL] set_phase("${requested}") -> ${live.phase()}`);
-              responses.push(
-                silentToolResult(
-                  fn,
-                  result.ok ? { result: `phase ${live.phase()}` } : { error: 'phase must be ivr, hold, or human' }
-                )
+              const phaseRow = silentToolResult(
+                fn,
+                result.ok ? { result: `phase ${live.phase()}` } : { error: 'phase must be ivr, hold, or human' }
               );
+              // A person just spoke and the model only marked the phase: let it answer now. With
+              // SILENT it waited for the person to speak again (about 9 s on the 2026-12-03 call).
+              if (result.ok && requested === 'human' && unansweredBeforeTool) phaseRow.scheduling = 'WHEN_IDLE';
+              responses.push(phaseRow);
             } else if (fn.name === 'send_dtmf') {
               const digits = fn.args?.digits || '';
               console.log(`[TOOL] send_dtmf("${digits}")`);
