@@ -31,6 +31,7 @@ if [ "${selftest%% *}" != skip ]; then   # unsure = run
     kit_test python3 -I $KIT_DIR/tools/test_layout_rules.py
     kit_test $KIT_DIR/tools/test_run_kit_test.sh
     kit_test $KIT_DIR/tools/test_protected_checkout.sh
+    kit_test $KIT_DIR/tools/test_commit.sh
     kit_test $KIT_DIR/tools/test_kit_selftest.sh
     if [ -d "$KIT_DIR/ops" ]; then
         kit_test python3 -I $KIT_DIR/ops/test_qa_dashboard.py

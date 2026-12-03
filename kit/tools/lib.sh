@@ -25,8 +25,20 @@ load_local() {
     done
 }
 
-# Every commit made by these tools ends with this line (set KIT_ATTRIBUTION in kit.env).
-ATTRIBUTION="${KIT_ATTRIBUTION:-Co-Authored-By: Claude <noreply@anthropic.com>}"
+# Commit trailer from KIT_ATTRIBUTION (kit.env). Empty or unset: none.
+ATTRIBUTION="${KIT_ATTRIBUTION-}"
+
+# git commit -q -m "$1", plus the attribution trailer when it is non-empty.
+# Extra args are git options before commit (for example -C <dir>).
+commit_with_attribution() {
+    local message=$1
+    shift
+    if [ -n "${ATTRIBUTION:-}" ]; then
+        git "$@" commit -q -m "$message" -m "$ATTRIBUTION"
+    else
+        git "$@" commit -q -m "$message"
+    fi
+}
 
 # need_lane heavy|light <self> [args…]
 # Re-exec <self> under tools/lane.sh unless this process already holds a
