@@ -831,8 +831,11 @@ for (const broken of [() => '', () => { throw new Error('boom'); }]) {
   }
 }
 
-// The model never calls set_phase('human'): after two back-and-forths in ivr the engine asks it
-// (hidden note) and the model decides. phaseAskExchanges: 0 never asks.
+// The model never calls set_phase('human'): after two back-and-forths in ivr, liveness sends a
+// phase_ask probe once the model is idle; the model's set_phase answer is tagged `check`.
+// Then a transfer back to a menu: the model sets ivr and the call is back in ivr.
+// phaseAskExchanges: 0 never asks.
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 for (const [label, options, asks] of [
   ['default', {}, 1],
   ['off', { phaseAskExchanges: 0 }, 0],
@@ -849,6 +852,9 @@ for (const [label, options, asks] of [
       voice: 'Charon',
       speakFirstDelayMs: 60000,
       logTranscripts: false,
+      silenceCheckIns: false,
+      modelBusyWindowMs: 40,
+      callerEndQuietMs: 40,
       transport: { sendAudio() {}, clear() {}, isOpen: () => true },
       createWebSocket: () => {
         ws = new MockWS();
@@ -864,18 +870,73 @@ for (const [label, options, asks] of [
     // model's answer starts; the model's turnComplete ends its answer.
     ws.receive({ serverContent: { outputTranscription: { text: 'I am calling to book a flight.' }, turnComplete: true } });
     ws.receive({ serverContent: { inputTranscription: { text: 'Hi, how can I help?' } } });
+    await wait(100); // their turn ends (callerEndQuietMs) before the model answers, as on a call
     ws.receive({ serverContent: { outputTranscription: { text: 'Japan, please.' } } });
     ws.receive({ serverContent: { turnComplete: true } });
     ws.receive({ serverContent: { inputTranscription: { text: 'Sure, what dates?' } } });
+    await wait(100);
     ws.receive({ serverContent: { outputTranscription: { text: 'Next Friday.' } } });
     assert.equal(askCount(), 0, `${label}: never asks while the model is answering`);
     ws.receive({ serverContent: { turnComplete: true } });
-    const sentAsks = askCount();
-    assert.equal(sentAsks, asks, `${label}: hidden phase ask sent`);
-    assert.equal(callRecord.events.filter((e) => e.type === 'phase_ask').length, asks, `${label}: ask logged`);
+    assert.equal(askCount(), 0, `${label}: waits for liveness, not sent inline`);
+    await wait(300);
+    assert.equal(askCount(), asks, `${label}: phase ask sent once the model is idle`);
+    assert.equal(callRecord.events.filter((e) => e.type === 'probe_sent' && e.kind === 'phase_ask').length, asks, `${label}: ask logged`);
     assert.equal(session.phase(), 'ivr', `${label}: the engine never sets the phase itself`);
+    await wait(150);
+    assert.equal(askCount(), asks, `${label}: asked once, not again`);
+    if (asks) {
+      ws.receive({ toolCall: { functionCalls: [{ id: 'p1', name: 'set_phase', args: { phase: 'human' } }] } });
+      assert.equal(session.phase(), 'human');
+      assert.ok(callRecord.events.some((e) => e.type === 'phase_change' && e.to === 'human' && e.source === 'check'), 'answer to the ask is tagged check');
+      // Transferred back to a menu or queue: the model moves the call back to ivr.
+      ws.receive({ serverContent: { inputTranscription: { text: 'Please hold while I transfer you. For billing, press 1.' } } });
+      ws.receive({ toolCall: { functionCalls: [{ id: 'p2', name: 'set_phase', args: { phase: 'ivr' } }] } });
+      assert.equal(session.phase(), 'ivr', 'human -> ivr after a transfer back to a menu');
+      assert.ok(callRecord.events.some((e) => e.type === 'phase_change' && e.from === 'human' && e.to === 'ivr'), 'human -> ivr logged');
+    }
+    session.close();
+  } finally {
+    console.log = realLog;
+  }
+}
+
+// A turn muted from its first words ("{pause} Yes, this is Alex") was never heard: not in the
+// transcript, not shown, logged by length only. A leading blank delta does not let it through.
+{
+  const events = [];
+  let ws = null;
+  const callRecord = record();
+  const realLog = console.log;
+  console.log = () => {};
+  try {
+    const session = createGeminiBridge({
+      callRecord,
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      logTranscripts: false,
+      onEvent: (event) => events.push(event),
+      transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+      createWebSocket: () => {
+        ws = new MockWS();
+        return ws;
+      },
+    });
+    session.start({ streamSid: 'local' });
+    ws.open();
+    ws.receive({ setupComplete: {} });
+    ws.receive({ serverContent: { outputTranscription: { text: ' ' } } });
+    ws.receive({ serverContent: { outputTranscription: { text: '{pause} Yes, this is Alex' } } });
     ws.receive({ serverContent: { turnComplete: true } });
-    assert.equal(askCount(), asks, `${label}: asked once, not again on the next turnComplete`);
+    assert.equal(callRecord.transcript.some((t) => t.speaker === 'ai'), false, 'muted mixed turn is not in the transcript');
+    assert.equal(events.some((e) => e.type === 'transcript' && e.speaker === 'ai'), false, 'nor on screen');
+    const dropped = callRecord.events.find((e) => e.type === 'stage_direction_dropped');
+    assert.ok(dropped && dropped.chars > 0, 'dropped turn is logged');
+    assert.equal(JSON.stringify(dropped).includes('Alex'), false, 'by length only');
+    ws.receive({ serverContent: { outputTranscription: { text: 'Hello, this is Alex.' }, turnComplete: true } });
+    assert.ok(callRecord.transcript.some((t) => t.speaker === 'ai' && t.text === 'Hello, this is Alex.'), 'the next turn is heard and kept');
     session.close();
   } finally {
     console.log = realLog;

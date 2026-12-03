@@ -30,6 +30,8 @@ export const LIVENESS_DEFAULTS = {
   silenceCheckIns: true,
   // Phases where quiet-line check-ins run. Hold never checks in. An app can limit this to ['human'].
   silenceCheckInPhases: ['ivr', 'human'],
+  // Still in ivr after this many back-and-forths: ask the model (PHASE_ASK_TEXT). 0 turns it off.
+  phaseAskExchanges: 2,
 };
 
 export const PROBE_REPLY_TEXT =
@@ -165,6 +167,8 @@ export function createLiveness(opts = {}) {
   let checkInSentAt = null;
   let failures = [];
   let consecutiveFailures = 0;
+  const phaseAsk = Number(cfg.phaseAskExchanges) > 0 ? createPhaseAskTracker({ exchanges: Number(cfg.phaseAskExchanges) }) : null;
+  let phaseAskDue = false;
 
   const runtime = {
     toolPending: false,
@@ -341,6 +345,11 @@ export function createLiveness(opts = {}) {
 
     probingKind: () => probing?.kind || null,
 
+    /** A finished transcript turn (speaker ai or them). Arms a phase ask when one is due. */
+    onTranscriptTurn(speaker, text) {
+      if (phaseAsk?.onTurn(speaker, text, phase)) phaseAskDue = true;
+    },
+
     callerUnanswered: () => callerUnanswered,
 
     setRuntime(flags) {
@@ -451,6 +460,7 @@ export function createLiveness(opts = {}) {
       phase = name;
       counters.phaseChanges += 1;
       pushEvent({ type: 'phase_change', from, to: name, source: source || 'model' });
+      if (name !== 'ivr') phaseAskDue = false;
       if (name !== 'human') clearTheyOwe();
       // Into a phase with check-ins from one without: the quiet time starts now, not when the
       // bot last spoke in the menu. Otherwise a person who just answered is asked "still there?".
@@ -497,6 +507,7 @@ export function createLiveness(opts = {}) {
 
     tick() {
       const at = now();
+      const actionsBefore = pendingActions.length;
       if (
         speechBurst &&
         !burstCounted &&
@@ -525,6 +536,15 @@ export function createLiveness(opts = {}) {
         const decision = recordFailure('probe_timeout');
         pushEvent({ type: 'probe_timeout', waitedMs, phase, kind: 'check_in' });
         pushAction({ type: 'probe_timeout', waitedMs, phase, kind: 'check_in', decision });
+        return;
+      }
+
+      if (status === 'probing' && probing?.kind === 'phase_ask' && at - probing.sentAt >= cfg.probeAckMs) {
+        // The model may simply keep talking to the person. Not a broken session: no reconnect.
+        const waitedMs = at - probing.sentAt;
+        probing = null;
+        status = armedTheyOwe ? 'they_owe' : callerUnanswered ? 'gemini_owes' : 'healthy';
+        pushEvent({ type: 'probe_unanswered', waitedMs, phase, kind: 'phase_ask' });
         return;
       }
 
@@ -591,6 +611,26 @@ export function createLiveness(opts = {}) {
             pushAction({ type: 'check_in', try: tryN, text: checkInNote(cfg.theirSilenceMs), phase });
           }
         }
+      }
+
+      // One owner for hidden notes: the phase ask goes out only when nothing else did this tick,
+      // no probe or check-in is open, the model is idle and the other side is not mid-turn.
+      if (
+        phaseAskDue &&
+        phase === 'ivr' &&
+        canNudge() &&
+        pendingActions.length === actionsBefore &&
+        (status === 'healthy' || status === 'they_owe') &&
+        !speechBurst &&
+        !heardTranscriptSpeech &&
+        idle()
+      ) {
+        phaseAskDue = false;
+        probing = { kind: 'phase_ask', sentAt: at };
+        status = 'probing';
+        counters.probesSent += 1;
+        pushEvent({ type: 'probe_sent', kind: 'phase_ask', phase });
+        pushAction({ type: 'probe', kind: 'phase_ask', text: PHASE_ASK_TEXT, phase });
       }
     },
 
