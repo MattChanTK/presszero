@@ -353,7 +353,14 @@ export function buildThinkingConfig(model, thinkingBudget, thinkingLevel = '') {
  *   Return `defer` to answer later with `replyTool`. Return `response` to answer now.
  *   Omit or return undefined and the built-in tool runs. A response must not contain a
  *   hard-blocked value. Blind DTMF / local TTS audio goes through `playLineAudio` only.
- * @param {string} [opts.systemInstruction] Replaces the built-in prompt. The caller strips secrets first.
+ * @param {string | ((info: {resumeTranscript: string, phase: string, resuming: boolean}) => string)} [opts.systemInstruction]
+ *   Replaces the built-in prompt. The caller strips secrets first. A function is called on
+ *   every connect, so a reconnect can carry the conversation so far.
+ * @param {boolean} [opts.silenceCheckIns] Default true (CLI): after the other side stays quiet the
+ *   model checks in, then says goodbye and ends the call. `false`: the caller owns silence and
+ *   end of call; reply-owed probes still run.
+ * @param {boolean} [opts.logTranscripts] Default true (CLI): print each final transcript line and
+ *   speaker name to the console. `false`: spoken words stay out of the console.
  * @param {Record<string, string>} [opts.promptFields] Non-blocked facts added to the built-in prompt.
  *   A hard-blocked key throws. Ignored when `systemInstruction` is set.
  * @param {string[]} [opts.askLiveKeys]
@@ -404,6 +411,8 @@ export function createGeminiSession({
   onFinished,
   onEvent,
   bargeIn = true,
+  silenceCheckIns = true,
+  logTranscripts = true,
   extraTools = [],
   onToolCall,
   systemInstruction,
@@ -418,7 +427,7 @@ export function createGeminiSession({
     assertNoHardBlockedOverride({ promptFields, askLiveKeys, fieldOverrides, blockedKeys });
   }
   const allowedPromptContext =
-    promptFields && typeof systemInstruction !== 'string'
+    promptFields && typeof systemInstruction !== 'string' && typeof systemInstruction !== 'function'
       ? Object.entries(promptFields)
           .filter(([key, value]) => value != null && value !== '' && !isHardBlocked(key))
           .map(([key, value]) => `- ${normalizeFieldKey(key)}: ${value}`)
@@ -591,6 +600,7 @@ export function createGeminiSession({
     ...defined('callerTurnOpenMs', callerTurnOpenMs),
     ...defined('backoffMs', backoffMs),
     ...defined('jitter', jitter),
+    silenceCheckIns: silenceCheckIns !== false,
   });
   const maxPendingFrames = Math.max(1, Math.ceil(live.config.pendingAudioMaxMs / FRAME_MS));
   callRecord.phase = live.phase();
@@ -682,7 +692,7 @@ export function createGeminiSession({
             count: 1,
           });
           emitEvent({ type: 'transcript', speaker: 'system', text: '(Hold music)', partial: false });
-          console.log('[THEM] (Hold music)');
+          if (logTranscripts) console.log('[THEM] (Hold music)');
         }
         notifyUpdate();
       } else if (currentSpeaker === 'ai' && isBracketOnlyText(text)) {
@@ -702,7 +712,7 @@ export function createGeminiSession({
             : currentOtherSpeakerName
               ? `THEM (${currentOtherSpeakerName})`
               : 'THEM';
-        console.log(`[${label}] ${entry.text}`);
+        if (logTranscripts) console.log(`[${label}] ${entry.text}`);
         notifyUpdate();
         if (currentSpeaker === 'ai' && !hangupPending && isFarewellText(entry.text)) {
           scheduleHangup({
@@ -811,6 +821,34 @@ export function createGeminiSession({
         turnComplete: true,
       },
     });
+  };
+
+  /** The embedding app's own prompt, or '' to use the built-in one. */
+  const customSystemInstruction = (info) => {
+    if (typeof systemInstruction === 'function') {
+      const text = systemInstruction(info);
+      if (typeof text !== 'string' || !text) throw new Error('systemInstruction() must return a non-empty string');
+      return text;
+    }
+    return typeof systemInstruction === 'string' ? systemInstruction : '';
+  };
+
+  /** App note to the model, not caller speech. False when the session cannot take it now. */
+  const sendAppHiddenTurn = (text) => {
+    if (closed || !geminiReady || typeof text !== 'string' || !text) return false;
+    sendHiddenTurn(text);
+    return true;
+  };
+
+  /** The app sets the phase (ivr, hold, human) from what it knows. False for an unknown name. */
+  const setPhase = (name) => {
+    const result = live.requestPhase(name, 'app');
+    callRecord.phase = live.phase();
+    if (result.changed) {
+      drainLiveness();
+      emitState();
+    }
+    return result.ok;
   };
 
   const publishLivenessStats = () => {
@@ -1732,9 +1770,8 @@ export function createGeminiSession({
             parts: [
               {
                 text:
-                  typeof systemInstruction === 'string' && systemInstruction
-                    ? systemInstruction
-                    : buildSystemPrompt({
+                  customSystemInstruction({ resumeTranscript, phase: resuming ? live.phase() : '', resuming }) ||
+                  buildSystemPrompt({
                         goal: callRecord.goal,
                         context: sessionContext,
                         callerName: callRecord.callerName,
@@ -2086,7 +2123,7 @@ export function createGeminiSession({
               const name = String(fn.args?.name || '').trim();
               if (name) {
                 currentOtherSpeakerName = name;
-                console.log(`[TOOL] set_speaker_name("${name}")`);
+                if (logTranscripts) console.log(`[TOOL] set_speaker_name("${name}")`);
                 callRecord.events.push({ time: new Date().toISOString(), type: 'speaker_name', name });
                 // Backfill the immediately preceding unlabeled "them" turn (typically their intro)
                 const prev = callRecord.transcript[callRecord.transcript.length - 1];
@@ -2343,6 +2380,9 @@ export function createGeminiSession({
     playLineAudio,
     interrupt,
     replyTool,
+    sendHiddenTurn: sendAppHiddenTurn,
+    setPhase,
+    phase: () => live.phase(),
     counters: () => ({
       audioBatchesSent: stats.audioBatchesSent,
       inputTranscriptions: stats.inputTranscriptionCount,
@@ -2372,6 +2412,8 @@ export function attachGeminiBridge({ twilioWs, ...rest }) {
  * transcripts, state, tool calls, setupComplete, scrubbed errors, and counters.
  * `playLineAudio` plays on the line only. `interrupt` is the caller's barge-in.
  * `replyTool` answers a deferred tool without writing the response into the log.
+ * `sendHiddenTurn(text)` gives the model an app note. `setPhase(name)` and `phase()`
+ * share the ivr/hold/human phase with the app.
  *
  * @param {object} opts `createGeminiSession` options, plus `transport`
  * @param {{ sendAudio: (mulaw8kBase64: string) => void, clear?: () => void, mark?: (name: string) => void, isOpen?: () => boolean }} opts.transport

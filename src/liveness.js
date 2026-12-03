@@ -26,6 +26,8 @@ export const LIVENESS_DEFAULTS = {
   initialPhase: 'ivr',
   // A caller burst this long never goes quiet, so Gemini-owes never starts.
   callerTurnOpenMs: 30000,
+  // false: never check in on a quiet line and never ask the model to end the call.
+  silenceCheckIns: true,
 };
 
 export const PROBE_REPLY_TEXT =
@@ -505,7 +507,7 @@ export function createLiveness(opts = {}) {
         }
       }
 
-      if (status === 'they_owe' && phase !== 'hold' && canNudge() && theyOweSince != null) {
+      if (cfg.silenceCheckIns && status === 'they_owe' && phase !== 'hold' && canNudge() && theyOweSince != null) {
         if (at - theyOweSince >= cfg.theirSilenceMs) {
           if (stillThereTries >= cfg.stillThereMaxTries) {
             status = 'ending';

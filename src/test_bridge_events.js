@@ -598,4 +598,60 @@ assert.throws(
   session.close();
 }
 
+// App hooks: a prompt function per connect, hidden turns, shared phase, quiet console.
+{
+  const events = [];
+  const prompts = [];
+  let ws = null;
+  const printed = [];
+  const realLog = console.log;
+  console.log = (...args) => printed.push(args.join(' '));
+  try {
+    const session = createGeminiBridge({
+      callRecord: record(),
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      speakFirstDelayMs: 60000,
+      logTranscripts: false,
+      silenceCheckIns: false,
+      systemInstruction: (info) => {
+        prompts.push(info);
+        return `APP PROMPT resuming=${info.resuming}`;
+      },
+      onEvent: (event) => events.push(event),
+      transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+      createWebSocket: () => {
+        ws = new MockWS();
+        return ws;
+      },
+    });
+    session.start({ streamSid: 'local' });
+    assert.equal(session.sendHiddenTurn('too early'), false, 'not ready yet');
+    ws.open();
+    assert.equal(ws.sent[0].setup.systemInstruction.parts[0].text, 'APP PROMPT resuming=false');
+    assert.deepEqual(prompts[0], { resumeTranscript: '', phase: '', resuming: false });
+    ws.receive({ setupComplete: {} });
+
+    assert.equal(session.sendHiddenTurn('note from the app'), true);
+    assert.equal(ws.sent.at(-1).clientContent.turns[0].parts[0].text, 'note from the app');
+    assert.equal(session.sendHiddenTurn(''), false);
+
+    assert.equal(session.phase(), 'ivr');
+    assert.equal(session.setPhase('human'), true);
+    assert.equal(session.phase(), 'human');
+    assert.ok(events.some((event) => event.type === 'state' && event.phase === 'human'));
+    assert.equal(session.setPhase('nonsense'), false);
+    assert.equal(session.phase(), 'human');
+
+    ws.receive({ serverContent: { inputTranscription: { text: 'my account number is spoken here' } } });
+    ws.receive({ serverContent: { turnComplete: true } });
+    assert.ok(events.some((event) => event.type === 'transcript' && !event.partial && /account number/.test(event.text)));
+    assert.equal(printed.some((line) => /account number/.test(line)), false, 'spoken words stay out of the console');
+    session.close();
+  } finally {
+    console.log = realLog;
+  }
+}
+
 console.log('Bridge events and barge-in off passed.');
