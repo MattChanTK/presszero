@@ -2046,7 +2046,7 @@ export function createGeminiSession({
         }
         if (sc.outputTranscription?.text) {
           const delta = sc.outputTranscription.text;
-          if ((currentSpeaker !== 'ai' || !currentText) && /^\s*[\[(]/.test(delta)) {
+          if ((currentSpeaker !== 'ai' || !currentText) && /^\s*[\[(<{]/.test(delta)) {
             dropAiAudio = true;
             sendTwilioClear();
           }
@@ -2063,7 +2063,7 @@ export function createGeminiSession({
             emitCounters();
             const mulawB64 = geminiPcm24kToTwilioMulaw8k(part.inlineData.data);
             if (dropAiAudio) {
-              // Bracket-only turn. Up to one chunk may already have played if audio beat the transcript.
+              // Stage-direction turn ([..], (..), {..}, <..>). Up to one chunk may already have played if audio beat the transcript.
             } else if (hangupAudioClosed) {
               // The goodbye turn is over. Do not play a later narration.
             } else if (mulawB64 && streamSid) {
