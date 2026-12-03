@@ -2,7 +2,7 @@
 
 How it is built and where to change things. File-by-file detail in `docs/code/`. Keep updated when files change.
 
-Node.js 20+, ESM, no build step. Deps: `dotenv`, `twilio`, `ws`. Entry points in package.json scripts. Package exports: `presszero/audio` (`src/audio.js`), `presszero/gemini-bridge` (`src/gemini_bridge.js`). The CLI imports that bridge.
+Node.js 20+, ESM, no build step. Deps: `dotenv`, `twilio`, `ws`. Entry points in package.json scripts. Package exports: `presszero` and `presszero/gemini-bridge` (`src/gemini_bridge.js`), `presszero/audio` (`src/audio.js`), `presszero/tunnel` (`src/tunnel.js`). The CLI imports that bridge and tunnel. Hook list: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## System architecture and data flow
 
@@ -44,11 +44,12 @@ During the call, the bridge relays phone audio to Gemini and Gemini audio back t
 
 The bridge and call controller persist the call record atomically as JSON and Markdown under `logs/`. The JSON record includes the supplied goal and context as well as call metadata; the Markdown log contains the goal, transcript, summary, and events. The MCP server starts calls through `src/call.js` and reads these local logs; it does not carry call audio.
 
-For other Node.js apps, `presszero/gemini-bridge` exports `createGeminiBridge` with a caller-provided audio transport, and `presszero/audio` exports the codec and DTMF helpers. This is an optional integration path through the same bridge logic; it does not require the CLI's Twilio server.
+For other Node.js apps, `presszero` / `presszero/gemini-bridge` export `createGeminiBridge` with a caller-provided audio transport, `presszero/audio` exports the codec and DTMF helpers, and `presszero/tunnel` exports `startPublicTunnel`. `bargeIn` defaults on. The app sets it off and uses `onEvent`. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 | File | What | Change here for |
 |---|---|---|
-| [`src/call.js`](code/call.md) | CLI (`npm run call`): reads .env, starts tunnel (Quick Tunnel, named tunnel, or localhost.run fallback), starts server, places Twilio call, polls status | call flags, tunnel logic, Twilio dial |
+| [`src/call.js`](code/call.md) | CLI (`npm run call`): reads .env, starts tunnel via `src/tunnel.js`, starts server, places Twilio call, polls status | call flags, Twilio dial |
+| [`src/tunnel.js`](code/tunnel.md) | `startPublicTunnel`: named cloudflared (`CLOUDFLARE_TUNNEL_TOKEN` + `PUBLIC_URL`), else Quick Tunnel, else localhost.run. Package entry `presszero/tunnel` | tunnel autostart |
 | `src/config.js` | Tracked non-secret defaults (`DEFAULT_GEMINI_LIVE_MODEL`, `DEFAULT_GEMINI_VOICE`, `DEFAULT_GEMINI_LANGUAGE`, `DEFAULT_PORT`, `DEFAULT_MAX_MINUTES`) | default model, voice, language, port, timeout |
 | [`src/server.js`](code/server.md) | HTTP + WebSocket server on `PORT` (8787): TwiML webhook, Twilio Media Stream socket, hands audio to the bridge | webhook routes, stream handling |
 | [`src/liveness.js`](design/LIVENESS.md) | Probe/phase/check-in timers. No sockets. | when to probe, hold, check-in wording, reconnect streak |
@@ -59,4 +60,6 @@ For other Node.js apps, `presszero/gemini-bridge` exports `createGeminiBridge` w
 | `src/test_mcp_server.js` | zero-dep stdio MCP JSON-RPC + log tool tests (run by `kit/tools/check.sh`) | |
 | `src/test_gemini_bridge.js` | Gemini bridge VAD, silence, hold-music, probe, reconnect, playback-mark hangup (run by `kit/tools/check.sh`) | |
 | `src/test_liveness.js` | Liveness timers and the Air Canada hold replay (run by `kit/tools/check.sh`) | |
-| `src/test_package_exports.js` | Self-import of `presszero/audio` and `presszero/gemini-bridge` (run by `kit/tools/check.sh`) | |
+| `src/test_package_exports.js` | Self-import of `presszero`, `presszero/audio`, `presszero/gemini-bridge`, `presszero/tunnel` (run by `kit/tools/check.sh`) | |
+| `src/test_bridge_events.js` | `bargeIn: false`, `interrupt()`, live `onEvent`, hard-blocked fields, blind line audio (run by `kit/tools/check.sh`) | |
+| `src/test_tunnel.js` | Named, quick, and fallback tunnel start with a fake spawn (run by `kit/tools/check.sh`) | |

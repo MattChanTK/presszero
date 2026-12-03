@@ -2,9 +2,9 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
 import twilio from 'twilio';
 import { startBridgeServer, saveCallLog } from './server.js';
+import { startPublicTunnel, waitForTunnelReady } from './tunnel.js';
 import {
   DEFAULT_GEMINI_LANGUAGE,
   DEFAULT_GEMINI_LIVE_MODEL,
@@ -50,116 +50,6 @@ Options:
   --test-goaway-after <sec>  Test only. Fire the goAway handover after this many seconds (off if omitted)
   --test-goaway-every <sec>  Test only. Repeat that handover every N seconds
 `);
-}
-
-async function waitForTunnelReady(publicUrl, timeoutMs = 25000) {
-  const healthUrl = `${publicUrl.replace(/\/$/, '')}/health`;
-  const deadline = Date.now() + timeoutMs;
-  let lastErr = 'no response';
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(healthUrl);
-      if (res.ok) return;
-      lastErr = `HTTP ${res.status}`;
-    } catch (err) {
-      lastErr = err.message;
-    }
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-  throw new Error(`Tunnel ${healthUrl} did not become healthy within ${timeoutMs / 1000}s (last error: ${lastErr})`);
-}
-
-function startNamedCloudflaredTunnel(token) {
-  const proc = spawn('cloudflared', ['tunnel', '--no-autoupdate', 'run', '--token', token], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  proc.stderr.on('data', (d) => {
-    const line = d.toString().trim();
-    if (line.includes('ERR') || line.includes('failed')) {
-      console.error(`[cloudflared] ${line}`);
-    }
-  });
-  return { proc };
-}
-
-function startLocalhostRunTunnel(port) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn(
-      'ssh',
-      [
-        '-o', 'StrictHostKeyChecking=no',
-        '-o', 'ServerAliveInterval=30',
-        '-o', 'ExitOnForwardFailure=yes',
-        '-R', `80:127.0.0.1:${port}`,
-        'nokey@localhost.run',
-      ],
-      { stdio: ['ignore', 'pipe', 'pipe'] }
-    );
-    let resolved = false;
-    const timeout = setTimeout(() => {
-      if (!resolved) {
-        proc.kill();
-        reject(new Error('Timed out waiting for localhost.run tunnel URL (20s).'));
-      }
-    }, 20000);
-
-    const onOutput = (data) => {
-      const text = data.toString();
-      const match = text.match(/https:\/\/[a-z0-9-]+\.lhr\.life/i);
-      if (match && !resolved) {
-        resolved = true;
-        clearTimeout(timeout);
-        resolve({ url: match[0], proc });
-      }
-    };
-
-    proc.stdout.on('data', onOutput);
-    proc.stderr.on('data', onOutput);
-    proc.on('error', (err) => {
-      if (!resolved) {
-        clearTimeout(timeout);
-        reject(new Error(`Failed to start localhost.run ssh tunnel (${err.message}).`));
-      }
-    });
-  });
-}
-
-function startCloudflaredTunnel(port) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn('cloudflared', ['tunnel', '--url', `http://127.0.0.1:${port}`], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let resolved = false;
-    const timeout = setTimeout(() => {
-      if (!resolved) {
-        proc.kill();
-        reject(new Error('Timed out waiting for cloudflared tunnel URL (20s).'));
-      }
-    }, 20000);
-
-    const onOutput = (data) => {
-      const text = data.toString();
-      const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-      if (match && !resolved) {
-        resolved = true;
-        clearTimeout(timeout);
-        resolve({ url: match[0], proc });
-      }
-    };
-
-    proc.stdout.on('data', onOutput);
-    proc.stderr.on('data', onOutput);
-    proc.on('error', (err) => {
-      if (!resolved) {
-        clearTimeout(timeout);
-        reject(
-          new Error(
-            `Failed to start cloudflared (${err.message}). Install cloudflared or set PUBLIC_URL in .env.`
-          )
-        );
-      }
-    });
-  });
 }
 
 async function main() {
@@ -269,25 +159,13 @@ async function main() {
     },
   });
 
-  const cfTunnelToken = process.env.CLOUDFLARE_TUNNEL_TOKEN || '';
-
-  if (publicUrl && cfTunnelToken) {
-    console.log(`Starting local server on port ${port} + Named Cloudflare Tunnel (${publicUrl})...`);
-    const tunnel = startNamedCloudflaredTunnel(cfTunnelToken);
-    tunnelProc = tunnel.proc;
-  } else if (!publicUrl) {
-    console.log(`Starting local server on port ${port} + Cloudflare Quick Tunnel...`);
-    try {
-      const tunnel = await startCloudflaredTunnel(port);
-      publicUrl = tunnel.url;
-      tunnelProc = tunnel.proc;
-    } catch (cfErr) {
-      console.warn(`Cloudflare Quick Tunnel failed (${cfErr.message}). Falling back to localhost.run SSH tunnel...`);
-      const fallback = await startLocalhostRunTunnel(port);
-      publicUrl = fallback.url;
-      tunnelProc = fallback.proc;
-    }
-  }
+  const tunnel = await startPublicTunnel({
+    port,
+    publicUrl,
+    tunnelToken: process.env.CLOUDFLARE_TUNNEL_TOKEN || '',
+  });
+  publicUrl = tunnel.url;
+  tunnelProc = tunnel.proc;
 
   console.log(`Bridge live at ${publicUrl} (verifying tunnel reachability...)`);
   try {

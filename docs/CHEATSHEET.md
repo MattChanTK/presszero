@@ -177,40 +177,17 @@ logs/<startedAt>_<callId>.json
 
 `startedAt` is the call's start time in UTC, with `:` and `.` turned into `-` (for example `2026-12-02T11-04-46-894Z_ac7ee82c29be`). The `.md` file is the readable transcript; the `.json` file is the same record for tools. Both are updated live while the call is in progress (`status: in_progress`), then marked completed. The CLI prints both paths when the call finishes.
 
-## 7. Using this repo as a package (PR 17)
-
-On branch `cursor/npm-package-exports-974e` (GitHub PR 17), this package is named `presszero` and exports two entry points the app can import, so audio conversion and the Gemini connection live in one place:
-
-- `presszero/audio` → `src/audio.js`
-- `presszero/gemini-bridge` → `src/gemini_bridge.js`
-
-The CLI (`node src/call.js`) uses that same `presszero/gemini-bridge` code. This is not on `main` until PR 17 is merged.
-
-From another Node 20 ESM app, after the branch is available:
+## 7. Using this repo as a package
 
 ```bash
-npm install github:MattChanTK/presszero#<ref>
+npm install github:MattChanTK/presszero#<tag-or-sha>
 ```
 
-`<ref>` is a commit, tag, or branch name. That line adds this GitHub repo as a dependency and downloads that exact version.
+- `presszero` and `presszero/gemini-bridge` → `createGeminiBridge`
+- `presszero/audio` → μ-law / PCM / DTMF
+- `presszero/tunnel` → `startPublicTunnel`
 
-```js
-import {
-  linearToMulawSample,
-  mulawToLinearSample,
-  encodeMulaw,
-  decodeMulaw,
-  resampleLinear,
-  resampleBox,
-  twilioMulaw8kToGeminiPcm16k,
-  geminiPcm24kToTwilioMulaw8k,
-  synthesizeDtmfMulawChunks,
-} from 'presszero/audio';
-
-import { createGeminiBridge } from 'presszero/gemini-bridge';
-```
-
-That PR also adds `npm run test-package` (`node src/test_package_exports.js`), which checks those import paths work. It is not on `main` yet.
+The CLI uses the same bridge with barge-in on. The app sets `bargeIn: false` and listens on `onEvent`. Full list: `docs/ARCHITECTURE.md`. `npm run test-package` checks the import paths.
 
 ## 8. Stop
 

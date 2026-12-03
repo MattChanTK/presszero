@@ -1,0 +1,601 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import WebSocket from 'ws';
+import { linearToMulawSample, synthesizeDtmfMulawChunks } from './audio.js';
+import {
+  createGeminiBridge,
+  createGeminiSession,
+  scrubSecretText,
+} from './gemini_bridge.js';
+import { DEFAULT_GEMINI_LIVE_MODEL } from './config.js';
+
+const secret = 'abc123secret';
+const keyUrl = `wss://example.test/ws?key=${secret}`;
+const blinded = Buffer.from('blind-value').toString('base64');
+const pinValue = 'do-not-send';
+
+assert.equal(scrubSecretText(`failed ${keyUrl}`).includes(secret), false);
+assert.match(scrubSecretText(`failed ${keyUrl}`), /key=\[redacted\]/);
+const aiza = 'AI' + 'za' + 'abcdefghij1234567890';
+assert.equal(scrubSecretText(`bad ${aiza}`).includes(aiza), false);
+
+class MockWS extends EventEmitter {
+  constructor() {
+    super();
+    this.readyState = WebSocket.CONNECTING;
+    this.sent = [];
+  }
+
+  send(data) {
+    this.sent.push(JSON.parse(data));
+  }
+
+  close(code = 1000, reason = Buffer.alloc(0)) {
+    this.readyState = WebSocket.CLOSED;
+    this.emit('close', code, reason);
+  }
+
+  open() {
+    this.readyState = WebSocket.OPEN;
+    this.emit('open');
+  }
+
+  receive(obj) {
+    this.emit('message', Buffer.from(JSON.stringify(obj)));
+  }
+}
+
+const record = () => ({
+  callId: 'events',
+  goal: 'ping',
+  context: '',
+  callerName: 'Alex',
+  transcript: [],
+  events: [],
+  errors: [],
+});
+
+assert.throws(
+  () =>
+    createGeminiSession({
+      callRecord: record(),
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      promptFields: { pin: pinValue },
+      createWebSocket: () => {
+        throw new Error('socket should not open');
+      },
+    }),
+  (err) => {
+    assert.match(err.message, /pin/);
+    assert.equal(err.message.includes(pinValue), false);
+    return true;
+  }
+);
+
+assert.throws(
+  () =>
+    createGeminiSession({
+      callRecord: record(),
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      fieldOverrides: { fullSsn: true },
+      createWebSocket: () => {
+        throw new Error('socket should not open');
+      },
+    }),
+  /full_ssn/
+);
+
+// bargeIn off: talk-over does not clear. interrupt() does. Later caller speech still opens activity.
+{
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const quiet = Buffer.alloc(160, 0xff).toString('base64');
+  let t = 0;
+  const twilioWs = new MockWS();
+  twilioWs.readyState = WebSocket.OPEN;
+  let ws = null;
+  const session = createGeminiSession({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    bargeIn: false,
+    now: () => t,
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_OFF', callSid: 'CA_OFF' } });
+  ws.open();
+  assert.equal(ws.sent[0].setup.realtimeInputConfig.automaticActivityDetection.disabled, true);
+  ws.receive({ setupComplete: {} });
+  const push = (payload, ms) => {
+    const steps = Math.max(1, Math.round(ms / 20));
+    for (let i = 0; i < steps; i++) {
+      t += 20;
+      twilioWs.receive({ event: 'media', media: { payload } });
+    }
+  };
+  ws.receive({
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  push(loud, 1600);
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'clear').length, 0, 'barge-in off does not clear');
+  assert.equal(ws.sent.filter((m) => m.realtimeInput?.activityStart).length, 0, 'barge-in off does not open activity');
+  session.interrupt();
+  assert.equal(twilioWs.sent.filter((m) => m.event === 'clear').length, 1, 'interrupt clears playback');
+  assert.ok(ws.sent.some((m) => m.realtimeInput?.activityStart), 'interrupt opens the caller activity');
+  ws.receive({ serverContent: { turnComplete: true } });
+  t += 1000;
+  push(quiet, 200);
+  const starts = ws.sent.filter((m) => m.realtimeInput?.activityStart).length;
+  push(loud, 200);
+  assert.ok(
+    ws.sent.filter((m) => m.realtimeInput?.activityStart).length > starts,
+    'local VAD still sends activityStart when the bot is quiet'
+  );
+  session.close();
+}
+
+// Events: live transcript, state, tools, setup, scrubbed errors, counters. Blind audio stays off Gemini.
+{
+  const events = [];
+  const played = [];
+  let ws = null;
+  const callRecord = record();
+  const session = createGeminiBridge({
+    callRecord,
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    bargeIn: false,
+    onEvent: (event) => events.push(event),
+    extraTools: [
+      {
+        name: 'transfer_to_user',
+        description: 'Hand the call to the user.',
+        parameters: { type: 'OBJECT', properties: { rep_name: { type: 'STRING' } } },
+      },
+      {
+        name: 'request_user_input',
+        description: 'Ask the user for a missing fact.',
+        parameters: { type: 'OBJECT', properties: { field_type: { type: 'STRING' } } },
+      },
+    ],
+    onToolCall: (call) => {
+      if (call.name === 'transfer_to_user' || call.name === 'request_user_input') return { defer: true };
+    },
+    transport: {
+      sendAudio(payload) {
+        played.push(payload);
+      },
+      clear() {},
+      isOpen: () => true,
+    },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  const names = ws.sent[0].setup.tools[0].functionDeclarations.map((tool) => tool.name);
+  assert.ok(names.includes('transfer_to_user'));
+  assert.ok(names.includes('request_user_input'));
+  ws.receive({ setupComplete: {} });
+  assert.ok(events.some((event) => event.type === 'setup_complete'));
+  assert.ok(events.some((event) => event.type === 'state' && event.geminiReady === true));
+
+  const silent = Buffer.alloc(160, linearToMulawSample(0)).toString('base64');
+  for (let i = 0; i < 5; i++) session.pushMulaw8k(silent);
+  assert.ok(events.some((event) => event.type === 'counters' && event.audioBatchesSent >= 1));
+
+  ws.receive({ serverContent: { inputTranscription: { text: 'hello' } } });
+  const partialAt = events.findIndex((event) => event.type === 'transcript' && event.partial && event.text === 'hello');
+  assert.ok(partialAt >= 0, 'transcript partial is emitted before the turn ends');
+  assert.equal(callRecord.transcript.length, 0, 'the call log still waits for the turn');
+
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(800, i * 2);
+  ws.receive({
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  assert.ok(session.counters().modelAudioFrames >= 1);
+  assert.equal(played.length, 1);
+
+  ws.receive({ serverContent: { turnComplete: true } });
+  const doneAt = events.findIndex((event) => event.type === 'counters' && event.turnComplete >= 1);
+  assert.ok(doneAt > partialAt, 'turnComplete counter comes after the live transcript');
+  assert.ok(events.some((event) => event.type === 'transcript' && event.partial === false && event.text === 'hello'));
+  assert.equal(session.counters().inputTranscriptions, 1);
+  assert.equal(session.counters().turnComplete, 1);
+
+  ws.receive({
+    toolCall: { functionCalls: [{ id: 'phase1', name: 'set_phase', args: { phase: 'human' } }] },
+  });
+  assert.ok(events.some((event) => event.type === 'state' && event.phase === 'human'));
+  assert.ok(events.some((event) => event.type === 'tool_call' && event.name === 'set_phase'));
+
+  ws.receive({
+    toolCall: {
+      functionCalls: [{ id: 'hand1', name: 'transfer_to_user', args: { rep_name: 'Sam' } }],
+    },
+  });
+  assert.ok(events.some((event) => event.type === 'tool_call' && event.name === 'transfer_to_user'));
+  assert.equal(
+    ws.sent.filter((message) => message.toolResponse?.functionResponses?.some((row) => row.id === 'hand1')).length,
+    0,
+    'a deferred tool waits for replyTool'
+  );
+  session.replyTool({ id: 'hand1', name: 'transfer_to_user', response: { status: 'alerting_user' } });
+  assert.ok(ws.sent.some((message) => message.toolResponse?.functionResponses?.some((row) => row.id === 'hand1')));
+
+  assert.throws(
+    () => session.replyTool({ id: 'pin1', name: 'request_user_input', response: { pin: pinValue } }),
+    (err) => {
+      assert.match(err.message, /pin/);
+      assert.equal(err.message.includes(pinValue), false);
+      return true;
+    }
+  );
+  assert.equal(JSON.stringify(ws.sent).includes(pinValue), false);
+  assert.equal(JSON.stringify(callRecord).includes(pinValue), false);
+
+  session.playLineAudio(blinded);
+  assert.ok(played.includes(blinded), 'blind audio plays on the line');
+  assert.equal(JSON.stringify(ws.sent).includes(blinded), false, 'blind audio is not sent to Gemini');
+  assert.equal(JSON.stringify(callRecord.transcript).includes(blinded), false);
+  assert.equal(JSON.stringify(callRecord.events).includes(blinded), false);
+  assert.equal(JSON.stringify(events).includes(blinded), false);
+
+  ws.receive({ error: { code: 400, message: `bad ${keyUrl}` } });
+  ws.emit('error', new Error(`connect failed ${keyUrl}`));
+  const logged = [...callRecord.errors.map((error) => error.message), ...events.filter((event) => event.type === 'error').map((event) => event.message)];
+  assert.ok(logged.some((message) => message.includes('[redacted]')));
+  assert.equal(logged.some((message) => message.includes(secret)), false);
+  assert.ok(events.some((event) => event.type === 'error' && event.code === 400));
+
+  ws.close(1007, Buffer.from(`key=${secret}`));
+  assert.ok(callRecord.errors.some((error) => error.code === 1007 && !String(error.message).includes(secret)));
+  assert.ok(events.some((event) => event.type === 'error' && event.code === 1007));
+  session.close();
+}
+
+assert.throws(
+  () =>
+    createGeminiSession({
+      callRecord: record(),
+      apiKey: 'test-key',
+      model: DEFAULT_GEMINI_LIVE_MODEL,
+      voice: 'Charon',
+      extraTools: [{ name: 'send_dtmf', description: 'nope' }],
+      createWebSocket: () => {
+        throw new Error('socket should not open');
+      },
+    }),
+  /collides with a built-in/
+);
+
+// A bare interrupt only clears playback. It does not open an empty activity or apologize.
+{
+  const twilioWs = new MockWS();
+  twilioWs.readyState = WebSocket.OPEN;
+  let ws = null;
+  const session = createGeminiSession({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    bargeIn: false,
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_INT', callSid: 'CA_INT' } });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  session.interrupt();
+  assert.equal(twilioWs.sent.filter((message) => message.event === 'clear').length, 1);
+  assert.equal(ws.sent.filter((message) => message.realtimeInput?.activityStart).length, 0);
+  assert.equal(ws.sent.filter((message) => message.clientContent).length, 0);
+  session.close();
+}
+
+// field_type naming a hard-blocked field is rejected, value and all.
+{
+  let ws = null;
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    onToolCall: () => ({ defer: true }),
+    extraTools: [{ name: 'request_user_input', description: 'ask', parameters: { type: 'OBJECT', properties: {} } }],
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({ toolCall: { functionCalls: [{ id: 'p1', name: 'request_user_input', args: { field_type: 'zip' } }] } });
+  assert.throws(
+    () => session.replyTool({ id: 'p1', name: 'request_user_input', response: { field_type: 'pin', value: pinValue } }),
+    (err) => {
+      assert.match(err.message, /pin/);
+      assert.equal(err.message.includes(pinValue), false);
+      return true;
+    }
+  );
+  assert.equal(JSON.stringify(ws.sent).includes(pinValue), false);
+  session.close();
+}
+
+// Fresh reconnect drops a deferred reply. Resume queues it until setupComplete.
+{
+  const fresh = [];
+  let freshWs = null;
+  const freshEvents = [];
+  const freshSession = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    onEvent: (event) => freshEvents.push(event),
+    onToolCall: (call) => (call.name === 'transfer_to_user' ? { defer: true } : undefined),
+    extraTools: [{ name: 'transfer_to_user', description: 'hand off', parameters: { type: 'OBJECT', properties: {} } }],
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      freshWs = new MockWS();
+      fresh.push(freshWs);
+      return freshWs;
+    },
+  });
+  freshSession.start({ streamSid: 'local' });
+  freshWs.open();
+  freshWs.receive({ setupComplete: {} });
+  freshWs.receive({ toolCall: { functionCalls: [{ id: 't1', name: 'transfer_to_user', args: { rep_name: 'Sam' } }] } });
+  freshWs.close(1011, Buffer.from('unavailable'));
+  assert.equal(fresh.length, 2);
+  assert.equal(
+    freshSession.replyTool({ id: 't1', name: 'transfer_to_user', response: { status: 'alerting_user' } }),
+    false
+  );
+  assert.ok(freshEvents.some((event) => event.type === 'tool_cancelled' && event.id === 't1'));
+  assert.equal(JSON.stringify(fresh[0].sent).includes('alerting_user'), false);
+  assert.equal(JSON.stringify(fresh[1].sent).includes('alerting_user'), false);
+  freshSession.close();
+
+  const resumed = [];
+  let resumeWs = null;
+  const resumeEvents = [];
+  const resumeSession = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    onEvent: (event) => resumeEvents.push(event),
+    onToolCall: (call) => (call.name === 'transfer_to_user' ? { defer: true } : undefined),
+    extraTools: [{ name: 'transfer_to_user', description: 'hand off', parameters: { type: 'OBJECT', properties: {} } }],
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      resumeWs = new MockWS();
+      resumed.push(resumeWs);
+      return resumeWs;
+    },
+  });
+  resumeSession.start({ streamSid: 'local' });
+  resumeWs.open();
+  resumeWs.receive({ setupComplete: {} });
+  resumeWs.receive({ sessionResumptionUpdate: { resumable: true, newHandle: 'h1' } });
+  resumeWs.receive({ toolCall: { functionCalls: [{ id: 't1', name: 'transfer_to_user', args: { rep_name: 'Sam' } }] } });
+  resumeWs.close(1006, Buffer.from('away'));
+  assert.equal(resumed.length, 2);
+  assert.equal(
+    resumeSession.replyTool({ id: 't1', name: 'transfer_to_user', response: { status: 'alerting_user' } }),
+    false
+  );
+  assert.ok(resumeEvents.some((event) => event.type === 'tool_reply' && event.queued === true && event.id === 't1'));
+  resumed[1].open();
+  resumed[1].receive({ setupComplete: {} });
+  assert.ok(
+    resumed[1].sent.some((message) => message.toolResponse?.functionResponses?.some((row) => row.id === 't1')),
+    'resume sends the queued tool result after setup'
+  );
+  resumeSession.close();
+}
+
+// Blind playback clears model audio and caller echo during the clip is not a Gemini turn.
+{
+  let t = 0;
+  const trace = [];
+  let ws = null;
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const clip = Buffer.alloc(3200, linearToMulawSample(5000)).toString('base64');
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    bargeIn: false,
+    now: () => t,
+    transport: {
+      sendAudio(payload) {
+        trace.push(['audio', payload]);
+      },
+      clear() {
+        trace.push(['clear']);
+      },
+      isOpen: () => true,
+    },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  const before = ws.sent.filter((message) => message.realtimeInput?.audio).length;
+  session.playLineAudio(clip);
+  assert.deepEqual(trace[0], ['clear']);
+  assert.equal(trace[1][0], 'audio');
+  for (let i = 0; i < 10; i++) {
+    t += 20;
+    session.pushMulaw8k(loud);
+  }
+  assert.equal(ws.sent.filter((message) => message.realtimeInput?.activityStart).length, 0);
+  assert.equal(ws.sent.filter((message) => message.realtimeInput?.audio).length, before);
+  session.close();
+}
+
+// A deferred tool holds off a check-in.
+{
+  let t = 0;
+  let ws = null;
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const session = createGeminiSession({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    theirSilenceMs: 40,
+    modelBusyWindowMs: 0,
+    probeAfterMs: 60000,
+    now: () => t,
+    onToolCall: (call) => (call.name === 'transfer_to_user' ? { defer: true } : undefined),
+    extraTools: [{ name: 'transfer_to_user', description: 'hand off', parameters: { type: 'OBJECT', properties: {} } }],
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  const twilioWs = new MockWS();
+  twilioWs.readyState = WebSocket.OPEN;
+  session.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_HOLD', callSid: 'CA_HOLD' } });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({
+    serverContent: {
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  ws.receive({ serverContent: { turnComplete: true } });
+  ws.receive({ toolCall: { functionCalls: [{ id: 't9', name: 'transfer_to_user', args: {} }] } });
+  t += 500;
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(ws.sent.filter((message) => message.clientContent).length, 0, 'deferred tool blocks the check-in');
+  session.close();
+}
+
+// Chunked blind audio clears once and stays gated for the whole clip.
+{
+  let t = 0;
+  const trace = [];
+  let ws = null;
+  const chunks = synthesizeDtmfMulawChunks('1234');
+  assert.ok(chunks.length > 10);
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    bargeIn: false,
+    now: () => t,
+    transport: {
+      sendAudio(payload) {
+        trace.push(['audio', payload]);
+      },
+      clear() {
+        trace.push(['clear']);
+      },
+      isOpen: () => true,
+    },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  let totalMs = 0;
+  for (const chunk of chunks) {
+    session.playLineAudio(chunk);
+    totalMs += Math.max(20, Math.ceil(Buffer.from(chunk, 'base64').length / 8));
+  }
+  assert.equal(trace.filter((row) => row[0] === 'clear').length, 1);
+  assert.equal(trace.filter((row) => row[0] === 'audio').length, chunks.length);
+  t = Math.floor(totalMs / 2);
+  const before = ws.sent.filter((message) => message.realtimeInput?.audio).length;
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  for (let i = 0; i < 10; i++) {
+    t += 20;
+    session.pushMulaw8k(loud);
+  }
+  assert.equal(ws.sent.filter((message) => message.realtimeInput?.audio).length, before);
+  assert.equal(ws.sent.filter((message) => message.realtimeInput?.activityStart).length, 0);
+  session.close();
+}
+
+// A deferred tool times out instead of holding the line forever.
+{
+  const events = [];
+  let ws = null;
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    deferMaxMs: 30,
+    onEvent: (event) => events.push(event),
+    onToolCall: () => ({ defer: true }),
+    extraTools: [{ name: 'transfer_to_user', description: 'hand off', parameters: { type: 'OBJECT', properties: {} } }],
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({ toolCall: { functionCalls: [{ id: 'slow', name: 'transfer_to_user', args: {} }] } });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(events.some((event) => event.type === 'tool_cancelled' && event.id === 'slow' && event.reason === 'timeout'));
+  assert.ok(
+    ws.sent.some((message) =>
+      message.toolResponse?.functionResponses?.some((row) => row.id === 'slow' && row.response?.error)
+    )
+  );
+  session.close();
+}
+
+console.log('Bridge events and barge-in off passed.');

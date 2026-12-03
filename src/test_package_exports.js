@@ -16,10 +16,18 @@ import {
   ACTIVITY_END_SILENCE_MS,
   BARGE_IN_MAX_GRACE_MS,
   BARGE_SUSTAIN_MS,
+  HARD_BLOCKED_FIELDS,
+  assertNoHardBlockedOverride,
   createGeminiBridge,
   createGeminiSession,
 } from 'presszero/gemini-bridge';
+import { createGeminiBridge as createFromRoot } from 'presszero';
+import { startPublicTunnel } from 'presszero/tunnel';
 
+assert.equal(createFromRoot, createGeminiBridge);
+assert.equal(typeof startPublicTunnel, 'function');
+assert.ok(HARD_BLOCKED_FIELDS.includes('pin'));
+assert.throws(() => assertNoHardBlockedOverride({ fieldOverrides: { fullSsn: true } }), /full_ssn/);
 assert.equal(ACTIVITY_END_SILENCE_MS, 400);
 assert.equal(BARGE_SUSTAIN_MS, 1000);
 assert.equal(BARGE_IN_MAX_GRACE_MS, 500);
