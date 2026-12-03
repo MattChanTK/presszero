@@ -365,6 +365,7 @@ export function buildThinkingConfig(model, thinkingBudget, thinkingLevel = '') {
  *   as advice.
  * @param {string[]} [opts.silenceCheckInPhases] Phases where check-ins run. Default `['ivr', 'human']`.
  *   Hold never checks in. `['human']` keeps a quiet menu or a silent transfer from being ended.
+ *   `[]` works like `silenceCheckIns: false`. Unknown names give a `config_warning` liveness event.
  * @param {boolean} [opts.logTranscripts] Default true (CLI): print each final transcript line and
  *   speaker name to the console. `false`: spoken words stay out of the console.
  * @param {Record<string, string>} [opts.promptFields] Non-blocked facts added to the built-in prompt.

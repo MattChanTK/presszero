@@ -493,6 +493,21 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   const step = person.jump(12000);
   assert.equal(step.actions[0]?.type, 'check_in', 'human: checks in');
 
+  // A quiet menu, then a person answers: the quiet time starts at the transfer, not in the menu.
+  const transfer = harness({ silenceCheckInPhases: ['human'] });
+  transfer.live.onTurnComplete({ spoken: true });
+  transfer.jump(30000);
+  transfer.live.requestPhase('human', 'model');
+  let afterTransfer = transfer.jump(500);
+  assert.equal(afterTransfer.actions.some((a) => a.type === 'check_in'), false, 'no instant check-in after a transfer');
+  afterTransfer = transfer.jump(11000);
+  assert.equal(afterTransfer.actions.some((a) => a.type === 'check_in'), false, 'still inside the quiet time');
+  afterTransfer = transfer.jump(1000);
+  assert.equal(afterTransfer.actions[0]?.type, 'check_in', 'checks in after a full quiet time in human');
+
+  const typo = harness({ silenceCheckInPhases: ['Human'] });
+  assert.equal(typo.live.takeEvents().some((e) => e.type === 'config_warning' && e.unknown.includes('Human')), true, 'unknown phase is reported');
+
   const held = harness({ silenceCheckInPhases: ['human', 'hold'] });
   held.live.requestPhase('hold', 'model');
   held.live.onTurnComplete({ spoken: true });
