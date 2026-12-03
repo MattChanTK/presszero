@@ -183,6 +183,10 @@ export function parseGoAwayTimeLeftMs(timeLeft) {
   return Math.max(0, Math.round(Number(match[1]) * 1000));
 }
 
+/** Hidden note after set_phase('human') when the person is still owed a reply. */
+export const REPLY_NOW_TEXT =
+  'System note, not from the caller. A live person is on the line and is waiting for you. Reply to their last words now, out loud, in one short line.';
+
 /** How long to wait for turnComplete after goAway. Idle turns wait 0. Open turns wait well before timeLeft. */
 export function goAwayWaitMs(
   timeLeft,
@@ -1525,9 +1529,23 @@ export function createGeminiSession({
     syncToolRuntime();
   };
 
+  /** One call-log row per tool reply sent: name and scheduling only, never args or results. */
+  const logToolReply = (row) => {
+    callRecord.events.push({
+      time: new Date().toISOString(),
+      type: 'tool_reply',
+      name: row.name,
+      scheduling: row.scheduling ?? 'default',
+      error: Boolean(row.response?.error),
+    });
+  };
+
+  // Deferred replies (replyTool, expiry, queued after a reconnect) all go out here.
   const sendToolRow = (row) => {
     if (!geminiReady) return false;
-    return sendToGemini({ toolResponse: { functionResponses: [row] } });
+    const sent = sendToGemini({ toolResponse: { functionResponses: [row] } });
+    if (sent) logToolReply(row);
+    return sent;
   };
 
   const flushQueuedReplies = () => {
@@ -2050,6 +2068,8 @@ export function createGeminiSession({
           stats.turnCompleteCount++;
           emitCounters({ force: true });
           const spoken = modelAudioThisTurn;
+          // A turn with no audio is a silent turn: the log shows when the model chose not to speak.
+          callRecord.events.push({ time: new Date().toISOString(), type: 'model_turn', spoken });
           flushTurn();
           modelAudioThisTurn = false;
           dropAiAudio = false;
@@ -2074,6 +2094,7 @@ export function createGeminiSession({
         live.setRuntime({ toolPending: true, hangupPending, reconnecting, geminiReady });
         try {
           const responses = [];
+          let replyNowAfterTools = false;
           // Read once per batch: an earlier call in the batch (e.g. ack) counts as model
           // activity and would clear it before set_phase sees it.
           const unansweredBeforeTool = live.callerUnanswered();
@@ -2126,10 +2147,10 @@ export function createGeminiSession({
                 fn,
                 result.ok ? { result: `phase ${live.phase()}` } : { error: 'phase must be ivr, hold, or human' }
               );
-              // A person just spoke and the model only marked the phase: let it answer now. With
-              // SILENT it waited for the person to speak again (about 9 s on the 2026-12-03 call).
-              if (result.ok && requested === 'human' && unansweredBeforeTool) phaseRow.scheduling = 'WHEN_IDLE';
               responses.push(phaseRow);
+              // A person just spoke and the model only marked the phase. WHEN_IDLE was not enough:
+              // on the 2026-12-03 12:32 call the model still stayed quiet for 16 s. Ask it directly.
+              if (result.ok && requested === 'human' && unansweredBeforeTool) replyNowAfterTools = true;
             } else if (fn.name === 'send_dtmf') {
               const digits = fn.args?.digits || '';
               console.log(`[TOOL] send_dtmf("${digits}")`);
@@ -2188,7 +2209,17 @@ export function createGeminiSession({
               });
             }
           }
-          if (responses.length > 0) sendOnWs(ws, { toolResponse: { functionResponses: responses } });
+          if (responses.length > 0 && sendOnWs(ws, { toolResponse: { functionResponses: responses } })) {
+            for (const row of responses) logToolReply(row);
+          }
+          // Never after a hangup: "reply now" would contradict "do not speak again".
+          // The flags only: an end_call the app refused or deferred has not ended the call yet,
+          // and the person is still waiting, so they still get the note.
+          const endingCall = hangupPending || hangupAwaitingGoodbye || hangupCloseAudioAfterTurn;
+          if (replyNowAfterTools && !endingCall) {
+            callRecord.events.push({ time: new Date().toISOString(), type: 'reply_now_note' });
+            sendHiddenTurn(REPLY_NOW_TEXT);
+          }
         } finally {
           toolCallInFlight = false;
           live.setRuntime({ toolPending: toolPendingNow(), hangupPending, reconnecting, geminiReady });
