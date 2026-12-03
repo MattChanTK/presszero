@@ -7,8 +7,10 @@
     "presszero": "src/call.js"
   },
   "exports": {
+    ".": "./src/gemini_bridge.js",
     "./audio": "./src/audio.js",
-    "./gemini-bridge": "./src/gemini_bridge.js"
+    "./gemini-bridge": "./src/gemini_bridge.js",
+    "./tunnel": "./src/tunnel.js"
   },
   "files": [
     "src",
@@ -26,7 +28,9 @@
     "test-mcp": "node src/test_mcp_server.js",
     "test-gemini": "node src/test_gemini_bridge.js",
     "test-liveness": "node src/test_liveness.js",
-    "test-package": "node src/test_package_exports.js"
+    "test-package": "node src/test_package_exports.js",
+    "test-bridge-events": "node src/test_bridge_events.js",
+    "test-tunnel": "node src/test_tunnel.js"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

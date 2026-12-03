@@ -119,44 +119,56 @@ node src/call.js \
 
 ## Using as a package
 
-Another Node 20 ESM app can import the same audio helpers and Gemini Live session the CLI uses. Install a git ref (commit, tag, or branch):
+Another Node 20 ESM app can depend on a git ref. Nothing is published to npm.
 
 ```bash
-npm install github:MattChanTK/presszero#<ref>
+npm install github:MattChanTK/presszero#<tag-or-sha>
 ```
 
-```js
-import {
-  linearToMulawSample,
-  mulawToLinearSample,
-  encodeMulaw,
-  decodeMulaw,
-  resampleLinear, // factor 2: 8 kHz -> 16 kHz
-  resampleBox, // factor 3: 24 kHz -> 8 kHz
-  twilioMulaw8kToGeminiPcm16k,
-  geminiPcm24kToTwilioMulaw8k,
-  synthesizeDtmfMulawChunks,
-} from 'presszero/audio';
+| Import | What |
+| :--- | :--- |
+| `presszero` or `presszero/gemini-bridge` | Gemini session: `createGeminiBridge` |
+| `presszero/audio` | μ-law / PCM helpers and DTMF tones |
+| `presszero/tunnel` | `startPublicTunnel`, `waitForTunnelReady` |
 
+`node src/call.js` uses the same bridge. Barge-in stays on. Pass `bargeIn: false` when your own code times the 1s sustain and 0.5s grace, then call `session.interrupt()`.
+
+```js
 import { createGeminiBridge } from 'presszero/gemini-bridge';
+import { startPublicTunnel } from 'presszero/tunnel';
+
+const tunnel = await startPublicTunnel({ port: 8787 });
+// tunnel.url is PUBLIC_URL, or the Quick Tunnel URL. Named cloudflared runs when
+// PUBLIC_URL and CLOUDFLARE_TUNNEL_TOKEN are both set.
 
 const session = createGeminiBridge({
   callRecord: { callId, goal, context, callerName, transcript: [], events: [], errors: [] },
   apiKey: process.env.GEMINI_API_KEY,
   model: 'gemini-3.8-live',
   voice: 'Charon',
+  bargeIn: false,
+  extraTools: [/* transfer_to_user, request_user_input */],
+  onToolCall(call) {
+    if (call.name === 'transfer_to_user' || call.name === 'request_user_input') return { defer: true };
+  },
+  onEvent(event) {
+    // transcript (partial true as text arrives), state, tool_call, setup_complete, error, counters
+  },
   transport: {
     sendAudio(mulaw8kBase64) { /* play 8 kHz mu-law */ },
-    clear() { /* drop queued playback */ },
-    mark(name) { /* optional; echo with session.markPlayed(name) */ },
+    clear() {},
+    mark(name) {},
     isOpen() { return true; },
   },
 });
 session.start({ streamSid: 'local' });
-session.pushMulaw8k(callerMulaw8kBase64); // or session.pushPcm16k(pcm16le16kHz)
+session.pushMulaw8k(callerMulaw8kBase64); // or session.pushPcm16k(pcm16le)
+session.playLineAudio(blindMulaw8k); // line only. Never sent to Gemini, logs, or the transcript.
+session.replyTool({ id, name, response }); // response must not carry a hard-blocked value
+session.interrupt(); // caller's barge-in: clear playback and open the caller activity
 ```
 
-`node src/call.js` loads this module (`presszero/gemini-bridge`). Twilio Media Streams is the transport inside `attachTwilio`. Pass `transport` to use another line. No second copy of the bridge.
+`HARD_BLOCKED_FIELDS` (`full_ssn`, `full_card_pan`, `card_cvv`, `pin`, `password`, `security_answer`, `binding_consent`) cannot be turned on through `promptFields`, `askLiveKeys`, or `fieldOverrides`. `counters()` reports audio batches sent, input transcriptions, model audio frames, and turnComplete. Error text has keys and credential URLs removed before it is logged. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## MCP Server (Use From Any AI Agent)
 
