@@ -2074,8 +2074,10 @@ export function createGeminiSession({
         live.setRuntime({ toolPending: true, hangupPending, reconnecting, geminiReady });
         try {
           const responses = [];
+          // Read once per batch: an earlier call in the batch (e.g. ack) counts as model
+          // activity and would clear it before set_phase sees it.
+          const unansweredBeforeTool = live.callerUnanswered();
           for (const fn of msg.toolCall.functionCalls) {
-            const unansweredBeforeTool = live.callerUnanswered();
             const phaseSource = live.probingKind() === 'phase_check' ? 'check' : 'model';
             live.onModelActivity({ via: 'tool', tool: fn.name });
             const toolArgs = fn.args && typeof fn.args === 'object' ? fn.args : {};

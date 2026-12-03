@@ -181,6 +181,10 @@ assert.throws(
   const phaseReply = (id) =>
     ws.sent.flatMap((m) => m.toolResponse?.functionResponses ?? []).find((row) => row.id === id);
 
+  ws.receive({ toolCall: { functionCalls: [{ id: 'ph0', name: 'set_phase', args: { phase: 'human' } }] } });
+  assert.equal(phaseReply('ph0').scheduling, 'SILENT', 'nobody spoke: nothing is owed, stay silent');
+  ws.receive({ toolCall: { functionCalls: [{ id: 'ph0b', name: 'set_phase', args: { phase: 'ivr' } }] } });
+
   push(loud, 600);
   push(quiet, 1500);
   ws.receive({ toolCall: { functionCalls: [{ id: 'ph1', name: 'set_phase', args: { phase: 'human' } }] } });
@@ -188,6 +192,19 @@ assert.throws(
 
   ws.receive({ toolCall: { functionCalls: [{ id: 'ph2', name: 'set_phase', args: { phase: 'hold' } }] } });
   assert.equal(phaseReply('ph2').scheduling, 'SILENT', 'hold stays silent');
+
+  ws.receive({ toolCall: { functionCalls: [{ id: 'ph2b', name: 'set_phase', args: { phase: 'ivr' } }] } });
+  push(loud, 600);
+  push(quiet, 1500);
+  ws.receive({
+    toolCall: {
+      functionCalls: [
+        { id: 'ack3', name: 'ack', args: {} },
+        { id: 'ph3', name: 'set_phase', args: { phase: 'human' } },
+      ],
+    },
+  });
+  assert.equal(phaseReply('ph3').scheduling, 'WHEN_IDLE', 'an ack earlier in the same batch does not hide the owed reply');
   session.close();
 }
 
