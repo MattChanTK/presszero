@@ -363,6 +363,8 @@ export function buildThinkingConfig(model, thinkingBudget, thinkingLevel = '') {
  *   end of call; reply-owed probes still run. The farewell fallback still calls
  *   `onHangupRequested` when the model says goodbye: an app that owns end of call treats that
  *   as advice.
+ * @param {string[]} [opts.silenceCheckInPhases] Phases where check-ins run. Default `['ivr', 'human']`.
+ *   Hold never checks in. `['human']` keeps a quiet menu or a silent transfer from being ended.
  * @param {boolean} [opts.logTranscripts] Default true (CLI): print each final transcript line and
  *   speaker name to the console. `false`: spoken words stay out of the console.
  * @param {Record<string, string>} [opts.promptFields] Non-blocked facts added to the built-in prompt.
@@ -416,6 +418,7 @@ export function createGeminiSession({
   onEvent,
   bargeIn = true,
   silenceCheckIns = true,
+  silenceCheckInPhases,
   logTranscripts = true,
   extraTools = [],
   onToolCall,
@@ -605,6 +608,7 @@ export function createGeminiSession({
     ...defined('backoffMs', backoffMs),
     ...defined('jitter', jitter),
     silenceCheckIns: silenceCheckIns !== false,
+    ...defined('silenceCheckInPhases', silenceCheckInPhases),
   });
   const maxPendingFrames = Math.max(1, Math.ceil(live.config.pendingAudioMaxMs / FRAME_MS));
   callRecord.phase = live.phase();

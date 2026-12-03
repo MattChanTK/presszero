@@ -28,6 +28,8 @@ export const LIVENESS_DEFAULTS = {
   callerTurnOpenMs: 30000,
   // false: never check in on a quiet line and never ask the model to end the call.
   silenceCheckIns: true,
+  // Phases where quiet-line check-ins run. Hold never checks in. An app can limit this to ['human'].
+  silenceCheckInPhases: ['ivr', 'human'],
 };
 
 export const PROBE_REPLY_TEXT =
@@ -85,6 +87,12 @@ export function createLiveness(opts = {}) {
           base > 0 ? Math.floor(Math.random() * Math.min(100, Math.max(1, Math.round(base * 0.1)))) : 0;
 
   let phase = PHASES.has(cfg.initialPhase) ? cfg.initialPhase : 'ivr';
+  const checkInPhases = new Set(
+    (Array.isArray(cfg.silenceCheckInPhases) ? cfg.silenceCheckInPhases : LIVENESS_DEFAULTS.silenceCheckInPhases).filter(
+      (name) => PHASES.has(name) && name !== 'hold'
+    )
+  );
+  const checkInPhaseAllowed = () => checkInPhases.has(phase);
   // healthy | gemini_owes | probing | they_owe | check_in | ending | recovering | failed
   let status = 'healthy';
   let callerUnanswered = false;
@@ -507,7 +515,7 @@ export function createLiveness(opts = {}) {
         }
       }
 
-      if (cfg.silenceCheckIns && status === 'they_owe' && phase !== 'hold' && canNudge() && theyOweSince != null) {
+      if (cfg.silenceCheckIns && checkInPhaseAllowed() && status === 'they_owe' && canNudge() && theyOweSince != null) {
         if (at - theyOweSince >= cfg.theirSilenceMs) {
           if (stillThereTries >= cfg.stillThereMaxTries) {
             status = 'ending';
