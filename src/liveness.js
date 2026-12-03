@@ -175,7 +175,8 @@ export function createLiveness(opts = {}) {
   const phaseAsk = Number(cfg.phaseAskExchanges) > 0 ? createPhaseAskTracker({ exchanges: Number(cfg.phaseAskExchanges) }) : null;
   let phaseAskDue = false;
   let unheardDue = false;
-  let unheardInARow = 0;
+  let unheardInARow = 0; // notes actually sent since the last heard turn
+  let unheardCapLogged = false;
   const MAX_UNHEARD_NOTES_IN_A_ROW = 2;
 
   const runtime = {
@@ -356,8 +357,14 @@ export function createLiveness(opts = {}) {
     /** The model's last turn was muted from its first words but had real words: tell it. */
     noteUnheardTurn() {
       // A stubborn model answering the note with another muted turn must not loop on notes.
-      if (unheardInARow >= MAX_UNHEARD_NOTES_IN_A_ROW) return;
-      unheardInARow += 1;
+      // Counts notes sent, not muted turns: two muted turns before one tick send one note.
+      if (unheardInARow >= MAX_UNHEARD_NOTES_IN_A_ROW) {
+        if (!unheardCapLogged) {
+          unheardCapLogged = true;
+          pushEvent({ type: 'note_capped', kind: 'unheard_turn', sent: unheardInARow, phase });
+        }
+        return;
+      }
       unheardDue = true;
     },
 
@@ -367,6 +374,7 @@ export function createLiveness(opts = {}) {
       if (String(text || '').trim() && !isBracketOnlyText(text)) {
         unheardDue = false;
         unheardInARow = 0;
+        unheardCapLogged = false;
       }
       if (phaseAsk?.onTurn(speaker, text, phase)) phaseAskDue = true;
     },
@@ -647,6 +655,7 @@ export function createLiveness(opts = {}) {
         idle()
       ) {
         unheardDue = false;
+        unheardInARow += 1;
         pushEvent({ type: 'note_sent', kind: 'unheard_turn', phase });
         pushAction({ type: 'probe', kind: 'unheard_turn', text: UNHEARD_TURN_TEXT, phase });
       }

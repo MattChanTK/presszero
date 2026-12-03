@@ -21,14 +21,28 @@ import {
   createGeminiBridge,
   createGeminiSession,
 } from 'presszero/gemini-bridge';
-import { createGeminiBridge as createFromRoot, ENGINE_PHONE_RULES, buildSystemPrompt as buildFromRoot } from 'presszero';
+import { createGeminiBridge as createFromRoot, ENGINE_PHONE_RULES, buildSystemPrompt as buildFromRoot, withEngineRules } from 'presszero';
 import { startPublicTunnel } from 'presszero/tunnel';
 
 assert.equal(createFromRoot, createGeminiBridge);
 // Apps include these lines in their own prompt; the built-in prompt carries the same ones.
 assert.match(ENGINE_PHONE_RULES.STAGE_DIRECTIONS, /<no speech>/);
 assert.match(ENGINE_PHONE_RULES.BACKCHANNEL, /backchannel/);
+assert.ok(Object.keys(ENGINE_PHONE_RULES).length >= 5);
+assert.match(ENGINE_PHONE_RULES.SET_PHASE, /`set_phase`/);
+assert.match(ENGINE_PHONE_RULES.HIDDEN_NOTES, /`ack`/);
 assert.equal(Object.isFrozen(ENGINE_PHONE_RULES), true);
+{
+  // An app prompt gets only the rules it left out, once.
+  const rules = Object.values(ENGINE_PHONE_RULES);
+  const full = `APP\n${rules.join('\n')}`;
+  assert.equal(withEngineRules(full), full, 'nothing added when every rule is there');
+  const partial = withEngineRules(`APP\n${ENGINE_PHONE_RULES.BACKCHANNEL}\n`);
+  assert.equal(partial.split(ENGINE_PHONE_RULES.BACKCHANNEL).length, 2, 'a kept rule is not repeated');
+  assert.match(partial, /^APP\n.*\n\n## Engine Rules\n/);
+  for (const rule of rules) assert.ok(partial.includes(rule));
+  assert.equal(withEngineRules(withEngineRules('APP')), withEngineRules('APP'), 'idempotent');
+}
 {
   const builtIn = buildFromRoot({ goal: 'x', context: '', callerName: 'Alex' });
   for (const line of Object.values(ENGINE_PHONE_RULES)) assert.ok(builtIn.includes(line), 'built-in prompt uses the shared line');

@@ -4,6 +4,7 @@ import WebSocket from 'ws';
 import { linearToMulawSample, synthesizeDtmfMulawChunks } from './audio.js';
 import {
   createGeminiBridge,
+  ENGINE_PHONE_RULES,
   createGeminiSession,
   REPLY_NOW_TEXT,
   scrubSecretText,
@@ -734,7 +735,10 @@ assert.throws(
     session.start({ streamSid: 'local' });
     assert.equal(session.sendHiddenTurn('too early'), false, 'not ready yet');
     ws.open();
-    assert.equal(ws.sent[0].setup.systemInstruction.parts[0].text, 'APP PROMPT resuming=false');
+    // The app prompt comes first, then the engine rules it left out.
+    const sent = ws.sent[0].setup.systemInstruction.parts[0].text;
+    assert.ok(sent.startsWith('APP PROMPT resuming=false\n\n## Engine Rules\n'), sent);
+    for (const rule of Object.values(ENGINE_PHONE_RULES)) assert.ok(sent.includes(rule), rule);
     assert.deepEqual(prompts[0], { resumeTranscript: '', phase: 'ivr', resuming: false });
     ws.receive({ setupComplete: {} });
 
