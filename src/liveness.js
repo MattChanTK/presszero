@@ -91,6 +91,11 @@ export const PHASE_ASK_TEXT =
   'call `set_phase` with `human`. If it is an automated menu, a recording, or a system that wants keypresses or keywords, ' +
   'call `set_phase` with `ivr`. Do not speak; just call the tool.';
 
+/** Hidden note after a turn that was muted from its first words but went on to real words. */
+export const UNHEARD_TURN_TEXT =
+  'Hidden note, not from the caller. Do not mention it. Your last turn was not heard: it started with a stage direction in brackets, so it was muted. ' +
+  'If it had words for the other person, say them again now, without any brackets. Otherwise stay silent.';
+
 /**
  * Decides when to ask the model about the phase, never the phase itself. Feed it each
  * finished transcript turn. In ivr, after `exchanges` back-and-forths (a real AI turn
@@ -169,6 +174,7 @@ export function createLiveness(opts = {}) {
   let consecutiveFailures = 0;
   const phaseAsk = Number(cfg.phaseAskExchanges) > 0 ? createPhaseAskTracker({ exchanges: Number(cfg.phaseAskExchanges) }) : null;
   let phaseAskDue = false;
+  let unheardDue = false;
 
   const runtime = {
     toolPending: false,
@@ -344,6 +350,11 @@ export function createLiveness(opts = {}) {
     status: () => status,
 
     probingKind: () => probing?.kind || null,
+
+    /** The model's last turn was muted from its first words but had real words: tell it. */
+    noteUnheardTurn() {
+      unheardDue = true;
+    },
 
     /** A finished transcript turn (speaker ai or them). Arms a phase ask when one is due. */
     onTranscriptTurn(speaker, text) {
@@ -611,6 +622,23 @@ export function createLiveness(opts = {}) {
             pushAction({ type: 'check_in', try: tryN, text: checkInNote(cfg.theirSilenceMs), phase });
           }
         }
+      }
+
+      // An unheard turn first: the other side may be waiting for words they never got.
+      if (
+        unheardDue &&
+        canNudge() &&
+        pendingActions.length === actionsBefore &&
+        status !== 'probing' &&
+        status !== 'check_in' &&
+        status !== 'ending' &&
+        !speechBurst &&
+        !heardTranscriptSpeech &&
+        idle()
+      ) {
+        unheardDue = false;
+        pushEvent({ type: 'note_sent', kind: 'unheard_turn', phase });
+        pushAction({ type: 'probe', kind: 'unheard_turn', text: UNHEARD_TURN_TEXT, phase });
       }
 
       // One owner for hidden notes: the phase ask goes out only when nothing else did this tick,

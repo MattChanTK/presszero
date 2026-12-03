@@ -254,9 +254,6 @@ export function computePcm16Rms(pcmBuf) {
 }
 
 /**
- * Build the default system prompt wrapping the user's call goal and context.
- */
-/**
  * Phone-manner rules the engine depends on (it mutes stage directions, treats backchannels as
  * keep-going). An app with its own `systemInstruction` should include these lines as they are,
  * so an engine fix reaches it with the pin bump alone.
@@ -268,6 +265,9 @@ export const ENGINE_PHONE_RULES = Object.freeze({
     '- A backchannel ("mhm", "yeah", "ok", "uh-huh") means keep going. It is not an interruption and not a request to stop.',
 });
 
+/**
+ * Build the default system prompt wrapping the user's call goal and context.
+ */
 export function buildSystemPrompt({
   goal,
   context,
@@ -734,6 +734,7 @@ export function createGeminiSession({
         // Muted from its first words (e.g. "{pause} Yes, this is Alex"): the other side heard
         // none of it, so it must not count as said. Length only, never the words.
         callRecord.events.push({ time: now, type: 'stage_direction_dropped', chars: text.length });
+        live.noteUnheardTurn();
       } else {
         const entry = {
           time: now,

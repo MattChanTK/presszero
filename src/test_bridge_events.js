@@ -9,7 +9,7 @@ import {
   scrubSecretText,
 } from './gemini_bridge.js';
 import { DEFAULT_GEMINI_LIVE_MODEL } from './config.js';
-import { PHASE_ASK_TEXT } from './liveness.js';
+import { PHASE_ASK_TEXT, UNHEARD_TURN_TEXT } from './liveness.js';
 
 const secret = 'abc123secret';
 const keyUrl = `wss://example.test/ws?key=${secret}`;
@@ -935,6 +935,8 @@ for (const [label, options, asks] of [
     const dropped = callRecord.events.find((e) => e.type === 'stage_direction_dropped');
     assert.ok(dropped && dropped.chars > 0, 'dropped turn is logged');
     assert.equal(JSON.stringify(dropped).includes('Alex'), false, 'by length only');
+    await wait(2300); // model idle: liveness tells it the muted turn was not heard
+    assert.equal(ws.sent.filter((m) => m.clientContent?.turns?.[0]?.parts?.[0]?.text === UNHEARD_TURN_TEXT).length, 1, 'model is told its turn was not heard');
     ws.receive({ serverContent: { outputTranscription: { text: 'Hello, this is Alex.' }, turnComplete: true } });
     assert.ok(callRecord.transcript.some((t) => t.speaker === 'ai' && t.text === 'Hello, this is Alex.'), 'the next turn is heard and kept');
     session.close();

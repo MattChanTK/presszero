@@ -8,6 +8,7 @@ import {
   isBracketOnlyText,
   LIVENESS_DEFAULTS,
   PHASE_ASK_TEXT,
+  UNHEARD_TURN_TEXT,
   PROBE_PHASE_TEXT,
   PROBE_REPLY_TEXT,
 } from './liveness.js';
@@ -393,6 +394,20 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   finishCaller(busy.live, busy.jump);
   const acts = busy.jump(5000).actions;
   assert.deepEqual(acts.map((a) => a.kind), ['reply_owed'], 'one note at a time: the reply probe, not both');
+  busy.live.onModelActivity({ via: 'tool', tool: 'ack' });
+  const later = busy.jump(2500).actions;
+  assert.deepEqual(later.map((a) => a.kind), ['phase_ask'], 'the due ask goes out after the reply probe is answered');
+
+  // An unheard (muted) turn gets one note once the model is idle; it is not a probe with a timeout.
+  const unheard = harness({ silenceCheckIns: false });
+  unheard.live.onModelActivity({ via: 'transcript' });
+  unheard.live.noteUnheardTurn();
+  assert.equal(unheard.jump(500).actions.length, 0, 'waits for an idle model');
+  const note = unheard.jump(2000).actions;
+  assert.deepEqual(note.map((a) => a.kind), ['unheard_turn']);
+  assert.equal(note[0].text, UNHEARD_TURN_TEXT);
+  assert.equal(unheard.live.probingKind(), null, 'no ack timeout for this note');
+  assert.equal(unheard.jump(5000).actions.length, 0, 'sent once');
 }
 
 // Connect arms a check-in. ack is not speech and does not move that timer.
