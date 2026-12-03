@@ -2,6 +2,10 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-03 Dropped APP-002 live call transfer (PR 3 closed)
+- PR 3 (`feat/live-call-transfer`, `9bd126e`, `30b6073`) closed unmerged. It shares no history with `main`, and the engine no longer transfers calls: the app passes `transfer_to_user` in `extraTools` and answers it in `onToolCall` with `defer` (see README and `docs/ARCHITECTURE.md`).
+- Kept as references for the app's handoff (presszero-app APP-010): private whisper to the user before bridging (`HANDOFF_TO_NUMBER`), and "Press 1 to accept" so carrier voicemail can't take the call (`HANDOFF_REQUIRE_ACCEPT`).
+
 ## 2026-12-02 System diagram for call and package flow
 - Added a runtime-accurate overview of CLI/MCP launch, Twilio and tunnel callbacks/media, Gemini audio/tool flow, local call logs, and the optional exported bridge API.
 

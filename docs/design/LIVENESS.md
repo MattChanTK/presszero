@@ -22,7 +22,7 @@ Air Canada call `c4876334e6b6` (9:07 to 9:11 PM PT, Dec 1) died on hold. The dea
 4. A reconnect is silent to the other party, except a half-spoken sentence.
 5. Be clear about who owes the next turn. Prompt the other party only when a person has gone quiet.
 
-Non-goals: live call transfer (APP-002), listen-in, changing the model or voice.
+Non-goals: live call transfer (handoff to the user is the app's job, presszero-app), listen-in, changing the model or voice.
 
 ## 3. What the Live API gives us
 
