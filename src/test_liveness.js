@@ -478,4 +478,42 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   assert.equal(step.actions.some((a) => a.type === 'probe' && a.kind === 'reply_owed'), true, 'reply-owed probe still runs');
 }
 
+// silenceCheckInPhases ['human']: a quiet menu or silent transfer is never checked in on or ended.
+{
+  const menu = harness({ silenceCheckInPhases: ['human'] });
+  menu.live.onTurnComplete({ spoken: true });
+  let acted = [];
+  for (let i = 0; i < 20; i++) acted = acted.concat(menu.jump(6000).actions);
+  assert.equal(acted.some((a) => a.type === 'check_in' || a.type === 'end_politely'), false, 'ivr: no check-in, no polite end');
+
+  const person = harness({ silenceCheckInPhases: ['human'] });
+  person.live.requestPhase('human', 'model');
+  person.live.takeEvents();
+  person.live.onTurnComplete({ spoken: true });
+  const step = person.jump(12000);
+  assert.equal(step.actions[0]?.type, 'check_in', 'human: checks in');
+
+  // A quiet menu, then a person answers: the quiet time starts at the transfer, not in the menu.
+  const transfer = harness({ silenceCheckInPhases: ['human'] });
+  transfer.live.onTurnComplete({ spoken: true });
+  transfer.jump(30000);
+  transfer.live.requestPhase('human', 'model');
+  let afterTransfer = transfer.jump(500);
+  assert.equal(afterTransfer.actions.some((a) => a.type === 'check_in'), false, 'no instant check-in after a transfer');
+  afterTransfer = transfer.jump(11000);
+  assert.equal(afterTransfer.actions.some((a) => a.type === 'check_in'), false, 'still inside the quiet time');
+  afterTransfer = transfer.jump(1000);
+  assert.equal(afterTransfer.actions[0]?.type, 'check_in', 'checks in after a full quiet time in human');
+
+  const typo = harness({ silenceCheckInPhases: ['Human'] });
+  assert.equal(typo.live.takeEvents().some((e) => e.type === 'config_warning' && e.unknown.includes('Human')), true, 'unknown phase is reported');
+
+  const held = harness({ silenceCheckInPhases: ['human', 'hold'] });
+  held.live.requestPhase('hold', 'model');
+  held.live.onTurnComplete({ spoken: true });
+  let heldActs = [];
+  for (let i = 0; i < 20; i++) heldActs = heldActs.concat(held.jump(6000).actions);
+  assert.equal(heldActs.some((a) => a.type === 'check_in'), false, 'hold never checks in, even if listed');
+}
+
 console.log('All liveness tests passed!');

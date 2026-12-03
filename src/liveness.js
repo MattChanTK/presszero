@@ -28,6 +28,8 @@ export const LIVENESS_DEFAULTS = {
   callerTurnOpenMs: 30000,
   // false: never check in on a quiet line and never ask the model to end the call.
   silenceCheckIns: true,
+  // Phases where quiet-line check-ins run. Hold never checks in. An app can limit this to ['human'].
+  silenceCheckInPhases: ['ivr', 'human'],
 };
 
 export const PROBE_REPLY_TEXT =
@@ -85,6 +87,13 @@ export function createLiveness(opts = {}) {
           base > 0 ? Math.floor(Math.random() * Math.min(100, Math.max(1, Math.round(base * 0.1)))) : 0;
 
   let phase = PHASES.has(cfg.initialPhase) ? cfg.initialPhase : 'ivr';
+  const requestedCheckInPhases = Array.isArray(cfg.silenceCheckInPhases)
+    ? cfg.silenceCheckInPhases
+    : LIVENESS_DEFAULTS.silenceCheckInPhases;
+  // An empty list works like silenceCheckIns: false. Unknown names are reported, not silently dropped.
+  const checkInPhases = new Set(requestedCheckInPhases.filter((name) => PHASES.has(name) && name !== 'hold'));
+  const unknownCheckInPhases = requestedCheckInPhases.filter((name) => !PHASES.has(name));
+  const checkInPhaseAllowed = () => checkInPhases.has(phase);
   // healthy | gemini_owes | probing | they_owe | check_in | ending | recovering | failed
   let status = 'healthy';
   let callerUnanswered = false;
@@ -141,6 +150,10 @@ export function createLiveness(opts = {}) {
   const pushAction = (action) => {
     pendingActions.push(action);
   };
+
+  if (unknownCheckInPhases.length > 0) {
+    pushEvent({ type: 'config_warning', option: 'silenceCheckInPhases', unknown: unknownCheckInPhases.map(String) });
+  }
 
   const idle = () =>
     lastModelActivityAt == null || now() - lastModelActivityAt >= cfg.modelBusyWindowMs;
@@ -393,6 +406,16 @@ export function createLiveness(opts = {}) {
       counters.phaseChanges += 1;
       pushEvent({ type: 'phase_change', from, to: name, source: source || 'model' });
       if (name !== 'human') clearTheyOwe();
+      // Into a phase with check-ins from one without: the quiet time starts now, not when the
+      // bot last spoke in the menu. Otherwise a person who just answered is asked "still there?".
+      if (!checkInPhases.has(from) && checkInPhases.has(name)) {
+        if (status === 'they_owe' || armedTheyOwe) {
+          theyOweSince = now();
+          stillThereTries = 0;
+        }
+        // A held connect time from the menu must not come back later (after an ack) as the start.
+        if (heldTheyOweSince != null) heldTheyOweSince = now();
+      }
       if (name === 'hold') {
         if (probing?.kind === 'reply_owed') probing = null;
         geminiOwesSince = null;
@@ -507,7 +530,7 @@ export function createLiveness(opts = {}) {
         }
       }
 
-      if (cfg.silenceCheckIns && status === 'they_owe' && phase !== 'hold' && canNudge() && theyOweSince != null) {
+      if (cfg.silenceCheckIns && checkInPhaseAllowed() && status === 'they_owe' && canNudge() && theyOweSince != null) {
         if (at - theyOweSince >= cfg.theirSilenceMs) {
           if (stillThereTries >= cfg.stillThereMaxTries) {
             status = 'ending';
