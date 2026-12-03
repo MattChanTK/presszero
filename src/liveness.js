@@ -175,6 +175,8 @@ export function createLiveness(opts = {}) {
   const phaseAsk = Number(cfg.phaseAskExchanges) > 0 ? createPhaseAskTracker({ exchanges: Number(cfg.phaseAskExchanges) }) : null;
   let phaseAskDue = false;
   let unheardDue = false;
+  let unheardInARow = 0;
+  const MAX_UNHEARD_NOTES_IN_A_ROW = 2;
 
   const runtime = {
     toolPending: false,
@@ -353,11 +355,19 @@ export function createLiveness(opts = {}) {
 
     /** The model's last turn was muted from its first words but had real words: tell it. */
     noteUnheardTurn() {
+      // A stubborn model answering the note with another muted turn must not loop on notes.
+      if (unheardInARow >= MAX_UNHEARD_NOTES_IN_A_ROW) return;
+      unheardInARow += 1;
       unheardDue = true;
     },
 
     /** A finished transcript turn (speaker ai or them). Arms a phase ask when one is due. */
     onTranscriptTurn(speaker, text) {
+      // A heard turn (theirs or the model's) makes a pending "not heard" note stale.
+      if (String(text || '').trim() && !isBracketOnlyText(text)) {
+        unheardDue = false;
+        unheardInARow = 0;
+      }
       if (phaseAsk?.onTurn(speaker, text, phase)) phaseAskDue = true;
     },
 

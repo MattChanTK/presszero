@@ -408,6 +408,24 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   assert.equal(note[0].text, UNHEARD_TURN_TEXT);
   assert.equal(unheard.live.probingKind(), null, 'no ack timeout for this note');
   assert.equal(unheard.jump(5000).actions.length, 0, 'sent once');
+
+  // A heard turn before the note goes out makes it stale.
+  const stale = harness({ silenceCheckIns: false });
+  stale.live.noteUnheardTurn();
+  stale.live.onTranscriptTurn('ai', 'Yes, this is Alex.');
+  assert.equal(stale.jump(3000).actions.some((a) => a.kind === 'unheard_turn'), false, 'no note about a turn that was heard');
+
+  // At most two notes in a row: a model that keeps muting itself does not loop.
+  const stubborn = harness({ silenceCheckIns: false });
+  let notes = 0;
+  for (let i = 0; i < 4; i++) {
+    stubborn.live.noteUnheardTurn();
+    notes += stubborn.jump(3000).actions.filter((a) => a.kind === 'unheard_turn').length;
+  }
+  assert.equal(notes, 2, 'capped at two in a row');
+  stubborn.live.onTranscriptTurn('them', 'Hello?');
+  stubborn.live.noteUnheardTurn();
+  assert.equal(stubborn.jump(3000).actions.filter((a) => a.kind === 'unheard_turn').length, 1, 'a heard turn resets the cap');
 }
 
 // Connect arms a check-in. ack is not speech and does not move that timer.
