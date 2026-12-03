@@ -418,14 +418,30 @@ function finishCaller(live, jump, { loudMs = 100, quietMs = 800 } = {}) {
   // At most two notes in a row: a model that keeps muting itself does not loop.
   const stubborn = harness({ silenceCheckIns: false });
   let notes = 0;
+  const capped = [];
   for (let i = 0; i < 4; i++) {
     stubborn.live.noteUnheardTurn();
-    notes += stubborn.jump(3000).actions.filter((a) => a.kind === 'unheard_turn').length;
+    const step = stubborn.jump(3000);
+    notes += step.actions.filter((a) => a.kind === 'unheard_turn').length;
+    capped.push(...step.events.filter((e) => e.type === 'note_capped'));
   }
   assert.equal(notes, 2, 'capped at two in a row');
+  assert.equal(capped.length, 1, 'the cap is logged once per streak');
+  assert.equal(capped[0].kind, 'unheard_turn');
+  assert.equal(capped[0].sent, 2);
   stubborn.live.onTranscriptTurn('them', 'Hello?');
   stubborn.live.noteUnheardTurn();
   assert.equal(stubborn.jump(3000).actions.filter((a) => a.kind === 'unheard_turn').length, 1, 'a heard turn resets the cap');
+
+  // The cap counts notes sent, not muted turns: two muted turns before one tick use up one note.
+  const burst = harness({ silenceCheckIns: false });
+  burst.live.noteUnheardTurn();
+  burst.live.noteUnheardTurn();
+  assert.equal(burst.jump(3000).actions.filter((a) => a.kind === 'unheard_turn').length, 1, 'one note for the burst');
+  burst.live.noteUnheardTurn();
+  const second = burst.jump(3000);
+  assert.equal(second.actions.filter((a) => a.kind === 'unheard_turn').length, 1, 'a second note is still allowed');
+  assert.equal(second.events.some((e) => e.type === 'note_capped'), false);
 }
 
 // Connect arms a check-in. ack is not speech and does not move that timer.

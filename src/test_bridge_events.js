@@ -4,6 +4,7 @@ import WebSocket from 'ws';
 import { linearToMulawSample, synthesizeDtmfMulawChunks } from './audio.js';
 import {
   createGeminiBridge,
+  ENGINE_PHONE_RULES,
   createGeminiSession,
   REPLY_NOW_TEXT,
   scrubSecretText,
@@ -734,7 +735,11 @@ assert.throws(
     session.start({ streamSid: 'local' });
     assert.equal(session.sendHiddenTurn('too early'), false, 'not ready yet');
     ws.open();
-    assert.equal(ws.sent[0].setup.systemInstruction.parts[0].text, 'APP PROMPT resuming=false');
+    // The app prompt comes first, then the engine rules it left out.
+    const sent = ws.sent[0].setup.systemInstruction.parts[0].text;
+    assert.ok(sent.startsWith('APP PROMPT resuming=false\n\n## Engine Rules\n'), sent);
+    for (const rule of Object.values(ENGINE_PHONE_RULES)) assert.ok(sent.includes(rule), rule);
+    assert.ok(sent.endsWith(Object.values(ENGINE_PHONE_RULES).at(-1)), 'the rules end the prompt');
     assert.deepEqual(prompts[0], { resumeTranscript: '', phase: 'ivr', resuming: false });
     ws.receive({ setupComplete: {} });
 
@@ -829,6 +834,32 @@ for (const broken of [() => '', () => { throw new Error('boom'); }]) {
   } finally {
     console.error = realError;
   }
+}
+
+// A string systemInstruction gets the engine rules appended too.
+{
+  let ws = null;
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    logTranscripts: false,
+    silenceCheckIns: false,
+    systemInstruction: 'STRING PROMPT',
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  const text = ws.sent[0].setup.systemInstruction.parts[0].text;
+  assert.ok(text.startsWith('STRING PROMPT\n\n## Engine Rules\n'), text);
+  for (const rule of Object.values(ENGINE_PHONE_RULES)) assert.ok(text.includes(rule), rule);
+  session.close();
 }
 
 // The model never calls set_phase('human'): after two back-and-forths in ivr, liveness sends a

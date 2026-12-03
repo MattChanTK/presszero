@@ -101,7 +101,7 @@ No answer is a freeze. Music after that speech turn does not arm another check.
 
 In `ivr`, the model can forget to call `human` while a person talks (2026-12-03 20:31 call). The bridge feeds each finished transcript turn to `onTranscriptTurn`. After `phaseAskExchanges` (2) back-and-forths still in `ivr`, a `phase_ask` probe is due. `tick()` sends it only when the model is idle (`modelBusyWindowMs`), the other side is not mid-turn, status is `healthy` or `they_owe`, and no other note went out that tick, so liveness stays the one owner of hidden notes. The question (`PHASE_ASK_TEXT`): a live person or a conversational AI agent is `human`; a menu, recording or keyword system is `ivr`; do not speak. The answer is tagged source `check`. Each ask doubles the wait for the next (2, 4, 8 exchanges); leaving `ivr` resets it. Unlike the hold check, no answer is not a freeze: it logs `probe_unanswered` and restores the status, with no reconnect.
 
-Prompt: on hold, call `set_phase` hold and say nothing. Never write or say stage directions (`ENGINE_PHONE_RULES.STAGE_DIRECTIONS`). Call `human` when a live person speaks, `ivr` when a menu returns. A fresh session's resume block states the current phase.
+Prompt: `ENGINE_PHONE_RULES.SET_PHASE` (hold on hold, queue or a stated transfer; `human` when a live person speaks; `ivr` when a menu returns), then say nothing on hold. Never write or say stage directions (`STAGE_DIRECTIONS`). Hidden notes get `ack` (`HIDDEN_NOTES`). An app prompt always gets the full block appended under `## Engine Rules`. A fresh session's resume block states the current phase.
 
 ### 4.6 Reconnect policy
 
@@ -123,7 +123,7 @@ No wake on an idle drop. If `modelAudioThisTurn` is set (audio already sent to T
 
 `RECONNECT_APOLOGY_MS` stays because the post-tool hangup grace uses it.
 
-Stage-direction output (`[On hold]`, `(silence)`, `{pause}`, `<no speech>`) is not transcript and not resume text. If a turn's first non-blank output-transcript text starts with `[`, `(`, `{` or `<`, the bridge sends Twilio `clear`, drops the rest of that turn's audio, and emits no partials for it (so it never flashes on screen). A few hundred milliseconds can already have played if audio beat the transcript. If that muted turn went on to real words (`{pause} Yes, this is Alex`), it stays out of the transcript, `stage_direction_dropped` logs its length only, and `noteUnheardTurn()` makes liveness send one hidden note (`UNHEARD_TURN_TEXT`) once the model is idle: the turn was not heard, say it again without brackets. A heard turn makes the note stale; at most two in a row.
+Stage-direction output (`[On hold]`, `(silence)`, `{pause}`, `<no speech>`) is not transcript and not resume text. If a turn's first non-blank output-transcript text starts with `[`, `(`, `{` or `<`, the bridge sends Twilio `clear`, drops the rest of that turn's audio, and emits no partials for it (so it never flashes on screen). A few hundred milliseconds can already have played if audio beat the transcript. If that muted turn went on to real words (`{pause} Yes, this is Alex`), it stays out of the transcript, `stage_direction_dropped` logs its length only, and `noteUnheardTurn()` makes liveness send one hidden note (`UNHEARD_TURN_TEXT`) once the model is idle: the turn was not heard, say it again without brackets. A heard turn makes the note stale. At most two notes sent in a row (counted when sent, so a burst of muted turns before one tick uses one); a muted turn past the cap logs `note_capped` once per streak.
 
 ### 4.8 Barge-in is ours
 
@@ -157,7 +157,7 @@ Test only, off by default: `--test-goaway-after <sec>` or `TEST_GOAWAY_AFTER` ru
 
 ## 6. Events and config
 
-Events added: `model_activity`, `probe_sent`, `probe_timeout`, `phase_change`, `check_in_sent`, `check_in_exhausted`, `reconnect` (`cause`, `mode`, `failuresInWindow`, `backoffMs`), `probe_unanswered` (phase ask), `note_sent` (`unheard_turn`), `stage_direction_dropped` (bridge, `chars` only).
+Events added: `model_activity`, `probe_sent`, `probe_timeout`, `phase_change`, `check_in_sent`, `check_in_exhausted`, `reconnect` (`cause`, `mode`, `failuresInWindow`, `backoffMs`), `probe_unanswered` (phase ask), `note_sent` (`unheard_turn`), `note_capped` (`unheard_turn`, `sent`), `stage_direction_dropped` (bridge, `chars` only).
 
 Removed: `gemini_deaf_watchdog`, `fresh_resume_wake`.
 

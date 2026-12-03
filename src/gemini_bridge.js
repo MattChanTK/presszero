@@ -254,16 +254,37 @@ export function computePcm16Rms(pcmBuf) {
 }
 
 /**
- * Phone-manner rules the engine depends on (it mutes stage directions, treats backchannels as
- * keep-going). An app with its own `systemInstruction` should include these lines as they are,
- * so an engine fix reaches it with the pin bump alone.
+ * Rules the engine depends on: it mutes stage directions, treats backchannels as keep-going,
+ * reads `set_phase` and answers hidden notes with `ack`. The built-in prompt has them all, and
+ * an app's own `systemInstruction` gets them all appended (see withEngineRules), so an engine
+ * fix reaches every app with the pin bump alone.
  */
 export const ENGINE_PHONE_RULES = Object.freeze({
   STAGE_DIRECTIONS:
     '- Never write or say stage directions in brackets, braces or angle brackets, such as [On hold], (silence), {pause} or <no speech>. When there is nothing to say, stay silent.',
   BACKCHANNEL:
     '- A backchannel ("mhm", "yeah", "ok", "uh-huh") means keep going. It is not an interruption and not a request to stop.',
+  TOOLS_SILENT:
+    '- Tool calls are silent. Never say a tool name, a phase, or that you are calling a tool. Just call it.',
+  SET_PHASE:
+    '- Tell the bridge where the call is with `set_phase`: `hold` when you are put on hold or in a queue, or when a person says they are transferring you; `human` the moment a live person speaks to you; `ivr` when an automated menu returns.',
+  HIDDEN_NOTES:
+    '- A hidden note from the bridge is not the other party. If it asks for a liveness check, call `ack` and do not speak, then reply to the other party only if their last words still need a reply.',
 });
+
+const ENGINE_RULES_HEADING = '## Engine Rules';
+
+/**
+ * An app prompt with the full ENGINE_PHONE_RULES block appended: the engine owns the end of
+ * the prompt. Always the whole block, never a substring check, so a reworded rule can't sit
+ * next to an app's stale copy. Apps should not copy these lines.
+ * @param {string} text
+ * @returns {string}
+ */
+export function withEngineRules(text) {
+  const prompt = String(text || '').replace(/\s+$/, '');
+  return `${prompt}\n\n${ENGINE_RULES_HEADING}\n${Object.values(ENGINE_PHONE_RULES).join('\n')}`;
+}
 
 /**
  * Build the default system prompt wrapping the user's call goal and context.
@@ -292,9 +313,11 @@ export function buildSystemPrompt({
     '- Sound natural, crisp, and direct — short sentences, no robotic filler.',
     '- Wait for the other party to speak first when the call connects (do not talk over greetings or automated menus).',
     '- If you reach an automated phone tree (IVR), listen for the right option and call the `send_dtmf` tool with the exact digits (or speak clearly if it asks for voice input).',
-    '- When you are put on hold or in a queue, call `set_phase` with `hold`, then say nothing at all.',
+    ENGINE_PHONE_RULES.SET_PHASE,
+    '- On hold or in a queue, say nothing at all.',
     ENGINE_PHONE_RULES.STAGE_DIRECTIONS,
-    '- Call `set_phase` with `human` the moment a live person speaks to you. Call it with `ivr` when an automated menu returns.',
+    ENGINE_PHONE_RULES.TOOLS_SILENT,
+    ENGINE_PHONE_RULES.HIDDEN_NOTES,
     languageRule,
     ENGINE_PHONE_RULES.BACKCHANNEL,
     '- If you are actually interrupted, stop and listen. Then continue from the exact place you stopped. Never restart from the beginning. If the bridge says to say "sorry, go ahead", say only that and wait.',
@@ -875,7 +898,7 @@ export function createGeminiSession({
    */
   const customSystemInstruction = (info) => {
     if (typeof systemInstruction !== 'function') {
-      return typeof systemInstruction === 'string' ? systemInstruction : '';
+      return typeof systemInstruction === 'string' && systemInstruction ? withEngineRules(systemInstruction) : '';
     }
     let text = '';
     try {
@@ -883,7 +906,7 @@ export function createGeminiSession({
     } catch {
       text = '';
     }
-    if (typeof text === 'string' && text) return text;
+    if (typeof text === 'string' && text) return withEngineRules(text);
     const message = 'systemInstruction() failed or returned no text; using the built-in prompt';
     console.error(`[CALL ${callRecord.callId}] ${message}`);
     callRecord.errors.push({ time: new Date().toISOString(), source: 'app', message });

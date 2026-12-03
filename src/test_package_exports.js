@@ -21,14 +21,22 @@ import {
   createGeminiBridge,
   createGeminiSession,
 } from 'presszero/gemini-bridge';
-import { createGeminiBridge as createFromRoot, ENGINE_PHONE_RULES, buildSystemPrompt as buildFromRoot } from 'presszero';
+import { createGeminiBridge as createFromRoot, ENGINE_PHONE_RULES, buildSystemPrompt as buildFromRoot, withEngineRules } from 'presszero';
 import { startPublicTunnel } from 'presszero/tunnel';
 
 assert.equal(createFromRoot, createGeminiBridge);
 // Apps include these lines in their own prompt; the built-in prompt carries the same ones.
 assert.match(ENGINE_PHONE_RULES.STAGE_DIRECTIONS, /<no speech>/);
 assert.match(ENGINE_PHONE_RULES.BACKCHANNEL, /backchannel/);
+assert.ok(Object.keys(ENGINE_PHONE_RULES).length >= 5);
+assert.match(ENGINE_PHONE_RULES.SET_PHASE, /`set_phase`/);
+assert.match(ENGINE_PHONE_RULES.HIDDEN_NOTES, /`ack`/);
 assert.equal(Object.isFrozen(ENGINE_PHONE_RULES), true);
+{
+  // The engine owns the end of the prompt: the full block, always, after the app's text.
+  const rules = Object.values(ENGINE_PHONE_RULES);
+  assert.equal(withEngineRules('APP\n'), `APP\n\n## Engine Rules\n${rules.join('\n')}`);
+}
 {
   const builtIn = buildFromRoot({ goal: 'x', context: '', callerName: 'Alex' });
   for (const line of Object.values(ENGINE_PHONE_RULES)) assert.ok(builtIn.includes(line), 'built-in prompt uses the shared line');
