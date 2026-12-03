@@ -408,9 +408,13 @@ export function createLiveness(opts = {}) {
       if (name !== 'human') clearTheyOwe();
       // Into a phase with check-ins from one without: the quiet time starts now, not when the
       // bot last spoke in the menu. Otherwise a person who just answered is asked "still there?".
-      if (!checkInPhases.has(from) && checkInPhases.has(name) && (status === 'they_owe' || armedTheyOwe)) {
-        theyOweSince = now();
-        stillThereTries = 0;
+      if (!checkInPhases.has(from) && checkInPhases.has(name)) {
+        if (status === 'they_owe' || armedTheyOwe) {
+          theyOweSince = now();
+          stillThereTries = 0;
+        }
+        // A held connect time from the menu must not come back later (after an ack) as the start.
+        if (heldTheyOweSince != null) heldTheyOweSince = now();
       }
       if (name === 'hold') {
         if (probing?.kind === 'reply_owed') probing = null;
