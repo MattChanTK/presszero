@@ -656,4 +656,36 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   assert.equal(heldActs.some((a) => a.type === 'check_in'), false, 'hold never checks in, even if listed');
 }
 
+// setPaused: the app holds the floor. No nudge or probe timeout while paused; clocks restart on resume.
+{
+  const away = harness({ silenceCheckInPhases: ['human'] });
+  away.live.requestPhase('human', 'model');
+  away.live.onTurnComplete({ spoken: true });
+  away.jump(6000);
+  assert.equal(away.live.setPaused(true), true);
+  assert.equal(away.live.setPaused(true), false, 'no change');
+  assert.equal(away.live.isPaused(), true);
+  let pausedActs = [];
+  for (let i = 0; i < 10; i++) pausedActs = pausedActs.concat(away.jump(6000).actions);
+  assert.deepEqual(pausedActs, [], 'paused: no check-in, probe or note');
+  away.live.setPaused(false);
+  assert.ok(away.live.takeEvents().some((e) => e.type === 'liveness_resumed'));
+  let resumed = away.jump(11000);
+  assert.equal(resumed.actions.some((a) => a.type === 'check_in'), false, 'resume restarts the quiet time');
+  resumed = away.jump(1500);
+  assert.equal(resumed.actions[0]?.type, 'check_in', 'a full quiet time after resume still checks in');
+
+  // A check-in open when the app takes the floor never times out into a reconnect.
+  const open = harness({ silenceCheckInPhases: ['human'] });
+  open.live.requestPhase('human', 'model');
+  open.live.onTurnComplete({ spoken: true });
+  assert.equal(open.jump(12500).actions[0]?.type, 'check_in');
+  open.live.setPaused(true);
+  let openActs = [];
+  for (let i = 0; i < 5; i++) openActs = openActs.concat(open.jump(4000).actions);
+  assert.equal(openActs.some((a) => a.type === 'probe_timeout'), false, 'no probe timeout while paused');
+  open.live.setPaused(false);
+  assert.equal(open.jump(3500).actions.some((a) => a.type === 'probe_timeout'), false, 'nor right after resume');
+}
+
 console.log('All liveness tests passed!');

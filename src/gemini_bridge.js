@@ -591,6 +591,9 @@ export function createGeminiSession({
   let reconnectTimer = null;
   let pendingMidSentence = false;
   let dropAiAudio = false;
+  // Floor switches the app sets (setHearing / setSpeaking). The session stays up either way.
+  let aiHears = true;
+  let aiSpeaks = true;
   let faultDropAt = null;
   let faultSocket = null;
 
@@ -923,6 +926,53 @@ export function createGeminiSession({
   const sendAppHiddenTurn = (text) => {
     if (closed || !geminiReady || typeof text !== 'string' || !text) return false;
     sendHiddenTurn(text);
+    return true;
+  };
+
+  const applyFloorSwitch = () => {
+    live.setPaused(!aiHears || !aiSpeaks);
+    callRecord.events.push({ time: new Date().toISOString(), type: 'floor_switch', hears: aiHears, speaks: aiSpeaks });
+    drainLiveness();
+    notifyUpdate();
+    emitEvent({ type: 'floor', hears: aiHears, speaks: aiSpeaks });
+  };
+
+  /**
+   * The app's hearing switch. Off: caller audio is dropped before Gemini, the VAD and every
+   * buffer; an open activity is closed; late input transcripts are dropped; liveness pauses
+   * (no check-ins, probes or notes). The session, go-away and resumption stay up.
+   * True when the switch changed.
+   */
+  const setHearing = (on) => {
+    const next = Boolean(on);
+    if (next === aiHears) return false;
+    aiHears = next;
+    if (!aiHears) {
+      pcmBatch.length = 0;
+      pendingPcmFrames.length = 0;
+      resetVad('deaf');
+      cancelGreet();
+    } else {
+      resetVad('hearing');
+    }
+    applyFloorSwitch();
+    return true;
+  };
+
+  /**
+   * The app's speaking switch. Off: queued AI audio is cleared, later model audio and
+   * send_dtmf never reach the line, and AI turns are not finalized into the transcript.
+   * Liveness pauses. The session stays up. True when the switch changed.
+   */
+  const setSpeaking = (on) => {
+    const next = Boolean(on);
+    if (next === aiSpeaks) return false;
+    aiSpeaks = next;
+    if (!aiSpeaks) {
+      sendTwilioClear();
+      cancelGreet();
+    }
+    applyFloorSwitch();
     return true;
   };
 
@@ -2051,7 +2101,8 @@ export function createGeminiSession({
           maybeFinishGoAway();
         }
 
-        if (sc.inputTranscription?.text) {
+        // Deaf: drop a late transcript too, so no caller words land in the record while the app holds the line.
+        if (sc.inputTranscription?.text && aiHears) {
           stats.inputTranscriptionCount++;
           stats.lastInputTranscriptionAt = stats.lastServerContentAt;
           emitCounters({ force: true });
@@ -2079,7 +2130,8 @@ export function createGeminiSession({
             dropAiAudio = true;
             sendTwilioClear();
           }
-          appendTranscript('ai', delta, { muted: startsMuted });
+          // Mute: the turn is never heard, so it is never finalized (same as a stage direction).
+          appendTranscript('ai', delta, { muted: startsMuted || !aiSpeaks });
           aiTurnInProgress = true;
           live.onModelActivity({ via: 'transcript' });
           noteBargeSentence(delta);
@@ -2091,7 +2143,9 @@ export function createGeminiSession({
             stats.modelAudioFrames++;
             emitCounters();
             const mulawB64 = geminiPcm24kToTwilioMulaw8k(part.inlineData.data);
-            if (dropAiAudio) {
+            if (!aiSpeaks) {
+              // Muted by the app: the model may still talk, but nothing reaches the line.
+            } else if (dropAiAudio) {
               // Stage-direction turn ([..], (..), {..}, <..>). Up to one chunk may already have played if audio beat the transcript.
             } else if (hangupAudioClosed) {
               // The goodbye turn is over. Do not play a later narration.
@@ -2208,6 +2262,14 @@ export function createGeminiSession({
               // A person just spoke and the model only marked the phase. WHEN_IDLE was not enough:
               // on the 2026-12-03 12:32 call the model still stayed quiet for 16 s. Ask it directly.
               if (result.ok && requested === 'human' && unansweredBeforeTool) replyNowAfterTools = true;
+            } else if (fn.name === 'send_dtmf' && !aiSpeaks) {
+              callRecord.events.push({ time: new Date().toISOString(), type: 'dtmf_blocked', reason: 'muted' });
+              notifyUpdate();
+              responses.push({
+                id: fn.id,
+                name: fn.name,
+                response: { result: 'Not sent: the app has the line right now. Wait until it hands the call back.' },
+              });
             } else if (fn.name === 'send_dtmf') {
               const digits = fn.args?.digits || '';
               console.log(`[TOOL] send_dtmf("${digits}")`);
@@ -2389,6 +2451,8 @@ export function createGeminiSession({
 
   // Caller audio after the empty-frame stat bump. Twilio media and pushPcm16k share this.
   const ingestCallerPcm = (pcmBuf) => {
+    // Deaf: the frame goes nowhere. Not to Gemini, not to the VAD, not to a buffer for later.
+    if (!aiHears) return;
     onCallerFrame(pcmBuf);
     if (lineAudible(now())) return;
     if (!geminiReady || toolCallInFlight) {
@@ -2501,6 +2565,10 @@ export function createGeminiSession({
     replyTool,
     sendHiddenTurn: sendAppHiddenTurn,
     setPhase,
+    setHearing,
+    setSpeaking,
+    hearing: () => aiHears,
+    speaking: () => aiSpeaks,
     phase: () => live.phase(),
     counters: () => ({
       audioBatchesSent: stats.audioBatchesSent,
@@ -2532,7 +2600,8 @@ export function attachGeminiBridge({ twilioWs, ...rest }) {
  * `playLineAudio` plays on the line only. `interrupt` is the caller's barge-in.
  * `replyTool` answers a deferred tool without writing the response into the log.
  * `sendHiddenTurn(text)` gives the model an app note. `setPhase(name)` and `phase()`
- * share the ivr/hold/human phase with the app.
+ * share the ivr/hold/human phase with the app. `setHearing(bool)` / `setSpeaking(bool)`
+ * make the AI deaf or mute without closing the session (secret moment, Take Over).
  *
  * @param {object} opts `createGeminiSession` options, plus `transport`
  * @param {{ sendAudio: (mulaw8kBase64: string) => void, clear?: () => void, mark?: (name: string) => void, isOpen?: () => boolean }} opts.transport
