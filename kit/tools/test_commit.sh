@@ -1,7 +1,7 @@
 #!/bin/bash
-# commit.sh: empty or unset KIT_ATTRIBUTION adds no trailer and does not error.
+# commit.sh: no Co-authored-by trailer unless KIT_ATTRIBUTION is set (environment or kit.env).
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
 fails=0
 checks=0
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/kit-commit-test.XXXXXX")
@@ -9,77 +9,72 @@ tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 ok() { checks=$((checks + 1)); }
 fail() { checks=$((checks + 1)); echo "FAIL $1"; fails=$((fails + 1)); }
+check() { if eval "$2"; then ok; else fail "$1"; fi; }
 
-setup_repo() {
-    local repo="$1" attr="$2"
-    mkdir -p "$repo/kit/tools"
-    cp "$root/tools/commit.sh" "$root/tools/lib.sh" "$root/tools/scan_secrets.py" "$root/tools/kit_env.py" "$repo/kit/tools/"
-    printf '%s\n' 'KIT_PROJECT="t"' 'KIT_MAIN_BRANCH="main"' "$attr" > "$repo/kit.env"
-    : > "$repo/CLAUDE.local.md"
-    git -C "$repo" init -q
-    git -C "$repo" config user.email t@example.com
-    git -C "$repo" config user.name t
+repo=$tmp/repo
+mkdir -p "$repo/kit/tools"
+cp "$here/commit.sh" "$here/lib.sh" "$here/scan_secrets.py" "$here/kit_env.py" "$repo/kit/tools/"
+git -C "$repo" init -q
+git -C "$repo" config user.email t@example.com
+git -C "$repo" config user.name t
+touch "$repo/CLAUDE.local.md"
+echo init > "$repo/init.txt"
+git -C "$repo" add init.txt
+git -C "$repo" commit -qm init
+
+# Drop the clean-env KIT_NO_ENV only when a case must read kit.env. Never inherit KIT_ATTRIBUTION.
+run() {
+    env -u KIT_ATTRIBUTION GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com \
+        GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com "$@"
 }
 
-# run_commit repo message file
-run_commit() {
-    env -u KIT_NO_ENV -u KIT_ATTRIBUTION "$1/kit/tools/commit.sh" "$2" "$3"
-}
+body() { git -C "$repo" log -1 --format=%B; }
 
-body_is() {
-    local repo="$1" want="$2" got
-    # pretty=format (not tformat) so git does not add a terminator newline.
-    # The x keeps the message's own trailing newlines through command substitution.
-    got=$(git -C "$repo" log -1 --pretty=format:%B; printf x)
-    got=${got%x}
-    [ "$got" = "$want" ]
-}
+compact() { printf '%s' "$1" | tr -d '[:space:]'; }
 
-repo=$tmp/empty
-setup_repo "$repo" 'KIT_ATTRIBUTION=""'
-echo note > "$repo/note.txt"
-if run_commit "$repo" "drop trailer" note.txt >"$repo/out" 2>"$repo/err"; then
-    ok
-else
-    fail "empty attribution commit failed: $(cat "$repo/err" "$repo/out")"
-fi
-if body_is "$repo" $'drop trailer\n'; then
-    ok
-else
-    fail "empty attribution body was $(git -C "$repo" log -1 --pretty=format:%B | od -An -tx1)"
-fi
-if git -C "$repo" log -1 --format=%B | grep -q 'Co-Authored-By\|anthropic'; then
-    fail "empty attribution still added a co-author trailer"
-else
-    ok
-fi
+echo one > "$repo/one.txt"
+run "$repo/kit/tools/commit.sh" "one" one.txt >/dev/null
+b=$(body)
+check "default commit has no co-author trailer" '! grep -qi "co-authored-by:" <<< "$b"'
+check "default body is the subject only" '[ "$(compact "$b")" = one ]'
 
-repo=$tmp/unset
-setup_repo "$repo" ""
-echo note > "$repo/note.txt"
-if run_commit "$repo" "no default" note.txt >"$repo/out" 2>"$repo/err"; then
-    ok
-else
-    fail "unset attribution commit failed: $(cat "$repo/err" "$repo/out")"
-fi
-if body_is "$repo" $'no default\n'; then
-    ok
-else
-    fail "unset attribution fell back to a trailer: $(git -C "$repo" log -1 --pretty=format:%B | od -An -tx1)"
-fi
+echo body > "$repo/body.txt"
+run "$repo/kit/tools/commit.sh" $'sub\n\nbody text' body.txt >/dev/null
+b=$(body)
+check "message body kept and no trailer" 'grep -qx "body text" <<< "$b" && ! grep -qi "co-authored-by:" <<< "$b"'
 
-repo=$tmp/set
-setup_repo "$repo" 'KIT_ATTRIBUTION="Signed-off-by: Test <t@example.com>"'
-echo note > "$repo/note.txt"
-if run_commit "$repo" "keep trailer" note.txt >"$repo/out" 2>"$repo/err"; then
-    ok
-else
-    fail "set attribution commit failed: $(cat "$repo/err" "$repo/out")"
-fi
-if body_is "$repo" $'keep trailer\n\nSigned-off-by: Test <t@example.com>\n'; then
-    ok
-else
-    fail "set attribution body was $(git -C "$repo" log -1 --pretty=format:%B | od -An -tx1)"
-fi
+echo blank > "$repo/blank.txt"
+run env KIT_ATTRIBUTION="" "$repo/kit/tools/commit.sh" "blank" blank.txt >/dev/null
+b=$(body)
+check "empty KIT_ATTRIBUTION adds no trailer" '[ "$(compact "$b")" = blank ]'
 
-[ "$fails" -eq 0 ] && echo "PASS $checks commit checks" || { echo "FAIL $fails of $checks commit checks"; exit 1; }
+echo spaces > "$repo/spaces.txt"
+run env KIT_ATTRIBUTION="   " "$repo/kit/tools/commit.sh" "spaces" spaces.txt >/dev/null
+b=$(body)
+check "blank KIT_ATTRIBUTION adds no trailer" '[ "$(compact "$b")" = spaces ]'
+
+echo env > "$repo/env.txt"
+run env KIT_ATTRIBUTION="Co-authored-by: Env Person <env@example.com>" \
+    "$repo/kit/tools/commit.sh" "env opt-in" env.txt >/dev/null
+b=$(body)
+check "KIT_ATTRIBUTION adds the co-author trailer" 'grep -qx "Co-authored-by: Env Person <env@example.com>" <<< "$b"'
+
+printf '%s\n' 'KIT_ATTRIBUTION="Co-authored-by: Kit Env <kit@example.com>"' > "$repo/kit.env"
+echo kitenv > "$repo/kitenv.txt"
+run env -u KIT_NO_ENV "$repo/kit/tools/commit.sh" "kit.env opt-in" kitenv.txt >/dev/null
+b=$(body)
+check "kit.env KIT_ATTRIBUTION adds the co-author trailer" 'grep -qx "Co-authored-by: Kit Env <kit@example.com>" <<< "$b"'
+
+printf '%s\n' 'KIT_ATTRIBUTION=""' > "$repo/kit.env"
+echo emptyenv > "$repo/emptyenv.txt"
+run env -u KIT_NO_ENV "$repo/kit/tools/commit.sh" "empty kit.env" emptyenv.txt >/dev/null
+b=$(body)
+check "empty kit.env KIT_ATTRIBUTION adds no trailer" '[ "$(compact "$b")" = emptykit.env ]'
+
+printf '%s\n' 'KIT_ATTRIBUTION="   "' > "$repo/kit.env"
+echo wsenv > "$repo/wsenv.txt"
+run env -u KIT_NO_ENV "$repo/kit/tools/commit.sh" "ws kit.env" wsenv.txt >/dev/null
+b=$(body)
+check "blank kit.env KIT_ATTRIBUTION adds no trailer" '[ "$(compact "$b")" = wskit.env ]'
+
+if [ $fails -eq 0 ]; then echo "PASS $checks commit.sh checks"; else echo "FAIL $fails of $checks commit.sh checks"; exit 1; fi

@@ -187,9 +187,7 @@ with tempfile.TemporaryDirectory() as tmp:
 lo.ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 test("kit tools and docs pass heavy", lo.lint_heavy() == [])
 test("kit tools pass bash32", lo.lint_bash32() == [])
-templates = [p for p in lo.find_workflow_files() if "/templates/" in p.replace(os.sep, "/")]
-if os.path.isdir(lo.repo_path("templates")):   # dev-kit itself; a project's own workflows are checked by its lint_repo run
-    test("kit workflow templates run every Mac step in a lane", templates and lo.lint_workflows(templates) == [])
+# dev-kit's own workflow templates are checked by tests/test_workflow_templates.py (dev-kit only, never vendored).
 
 print(f"{'PASS' if failures == 0 else 'FAIL'} {count} lint_repo tests" + (f" ({failures} failed)" if failures else ""))
 raise SystemExit(1 if failures else 0)
