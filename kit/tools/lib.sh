@@ -1,10 +1,17 @@
 #!/bin/bash
-# Shared by the kit's tools: run from the project's repo root, load kit.env (tracked, per-repo settings) and the git-ignored .env.local.
+# Shared by the kit's tools: run from the project's repo root, load kit.env (tracked, per-repo settings), kit.<addon>.env for each installed add-on, and the git-ignored .env.local.
 # KIT_DIR is the vendored kit folder (kit/ in a project, or the kit/ folder of dev-kit itself).
 KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$(git -C "$KIT_DIR" rev-parse --show-toplevel)"
 
-[ -z "${KIT_NO_ENV:-}" ] && [ -f kit.env ] && { set -a; source kit.env; set +a; }
+if [ -z "${KIT_NO_ENV:-}" ]; then
+    [ -f kit.env ] && { set -a; source kit.env; set +a; }
+    # Add-on settings: kit.<addon>.env, read only when that add-on is installed (kit/<addon>/). It comes after kit.env, so
+    # a key set in both takes the add-on file's value. Add a name to this list for a future add-on.
+    for addon in ios; do
+        if [ -d "$KIT_DIR/$addon" ] && [ -f "kit.$addon.env" ]; then set -a; source "kit.$addon.env"; set +a; fi
+    done
+fi
 
 # A new worktree has no git-ignored files: copy the setup files from the main checkout. One already there is kept.
 # KIT_SECRET_ENV_FILES (kit.env) lists the git-ignored env files with secrets; default .env.local.
@@ -25,20 +32,8 @@ load_local() {
     done
 }
 
-# Commit trailer from KIT_ATTRIBUTION (kit.env). Empty or unset: none.
+# Commit trailer. Empty unless KIT_ATTRIBUTION is set (environment or kit.env). Blank means no trailer.
 ATTRIBUTION="${KIT_ATTRIBUTION-}"
-
-# git commit -q -m "$1", plus the attribution trailer when it is non-empty.
-# Extra args are git options before commit (for example -C <dir>).
-commit_with_attribution() {
-    local message=$1
-    shift
-    if [ -n "${ATTRIBUTION:-}" ]; then
-        git "$@" commit -q -m "$message" -m "$ATTRIBUTION"
-    else
-        git "$@" commit -q -m "$message"
-    fi
-}
 
 # need_lane heavy|light <self> [args…]
 # Re-exec <self> under tools/lane.sh unless this process already holds a
