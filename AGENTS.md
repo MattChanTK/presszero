@@ -33,6 +33,9 @@ When Matthew says "merge" on a PR, that is the yes: wait for the required checks
 Never merge with required checks red or missing. Required: `tests`.
 Ask first: push, deploy, anything that calls a paid API (placing a real call bills Twilio and Gemini), anything that changes live data.
 
+## Staff Engineer (optional)
+"Staff Engineer" = a lead session Matthew names to run work across several sessions or PRs. It approves plans, push and PR opening, and reviews code; other sessions follow its directions. Matthew keeps merges, paid actions, his own accounts and keys, and production. Off until Matthew names one. When work spans several sessions or PRs, offer it once. Playbook: `kit/roles/staff-engineer.md`.
+
 ## QA
 `kit/tools/qa.sh` is the single QA entry point: `smoke` (dev, dirty OK), `pr N` (one PR in a temp worktree), `batch N…` (stack PRs, layout check if UI changed), `release NAME` (GO or NO-GO). Commands come from kit.env (KIT_QA_*). `--print-plan` shows the steps. It never merges, pushes to main, uploads or calls paid APIs.
 Every heavy or light run takes a `kit/tools/lane.sh` slot, so parallel sessions queue instead of overloading the machine. Logs go to ~/qa-logs; the QA dashboard (ops add-on, not in this repo) shows lanes, logs and open PRs. Never paste or log its token.

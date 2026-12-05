@@ -2,6 +2,10 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-05 dev-kit v1.6.2: Staff Engineer section
+- kit/ updated v1.1.0 -> v1.6.2 (optional suites via `ci_suites.sh`, opt-in commit trailer now upstream so the local kit edit from #20 is dropped, select_xcode fix, new `kit/roles/staff-engineer.md` playbook). `KIT_ATTRIBUTION=""` still means no trailer.
+- AGENTS.md: "Staff Engineer (optional)" section so any agent knows the term (lead session Matthew names; approves plans, push and PRs, reviews code; Matthew keeps merges, paid actions, accounts and keys, production) and offers it once on multi-session work.
+
 ## 2026-12-05 Floor switches: AI deaf / mute without closing the session (APP-004)
 - `setHearing(bool)` / `setSpeaking(bool)` (+ `hearing()` / `speaking()`) on the bridge. Deaf: caller audio dropped before Gemini, the VAD and every buffer; open activity closed; late input transcripts dropped. Mute: queued line audio cleared; model audio, `send_dtmf` and `end_call` never act on the line; muted AI turns are not kept (`muted_turn_dropped`).
 - While deaf or mute no engine hidden note goes out (`hidden_note_held`) and the app's `sendHiddenTurn` returns false. `liveness.setPaused` stops nudges and probe timeouts, and restarts every silence clock on resume.
