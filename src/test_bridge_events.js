@@ -1074,6 +1074,66 @@ for (const [label, options, asks] of [
     callRecord.events.filter((e) => e.type === 'floor_switch').map((e) => [e.hears, e.speaks]),
     [[false, true], [true, true], [true, false], [true, true]]
   );
+
+  // end_call never hangs up on the member while the app holds the line, in either mode.
+  for (const [mode, flip] of [['deaf', (on) => session.setHearing(on)], ['muted', (on) => session.setSpeaking(on)]]) {
+    flip(false);
+    ws.receive({ toolCall: { functionCalls: [{ id: `end-${mode}`, name: 'end_call', args: { reason: 'done' } }] } });
+    const endReply = ws.sent.flatMap((m) => m.toolResponse?.functionResponses ?? []).find((r) => r.id === `end-${mode}`);
+    assert.match(endReply.response.result, /Not ended/, `${mode}: end_call refused`);
+    assert.ok(callRecord.events.some((e) => e.type === 'end_call_blocked' && e.reason === mode));
+    assert.equal(callRecord.events.some((e) => e.type === 'end_call'), false, `${mode}: no hangup scheduled`);
+    flip(true);
+  }
+
+  session.close();
+}
+
+// Deaf through a quiet stretch: the check-in that would fire never goes to Gemini; hearing again it can.
+for (const deaf of [false, true]) {
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  let ws = null;
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    logTranscripts: false,
+    theirSilenceMs: 150,
+    modelBusyWindowMs: 10,
+    phaseAskExchanges: 0,
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({
+    serverContent: {
+      outputTranscription: { text: 'Is anyone there?' },
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  ws.receive({ serverContent: { turnComplete: true } });
+  if (deaf) {
+    session.setHearing(false);
+    assert.equal(session.sendHiddenTurn('app note'), false, 'app note refused while deaf, so the app keeps it');
+  }
+  const before = ws.sent.length;
+  await wait(600);
+  const notes = ws.sent.slice(before).filter((m) => m.clientContent);
+  if (deaf) {
+    assert.equal(ws.sent.length, before, 'deaf: zero messages to Gemini through the quiet stretch');
+    session.setHearing(true);
+    assert.equal(session.sendHiddenTurn('hand back'), true, 'hand-back note goes once the AI hears');
+  } else {
+    assert.ok(notes.length > 0, 'control: hearing, the same quiet stretch sends a check-in');
+  }
   session.close();
 }
 

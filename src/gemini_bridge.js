@@ -667,6 +667,7 @@ export function createGeminiSession({
   let currentSpeaker = null;
   let currentText = '';
   let currentTurnMuted = false;
+  let currentTurnFloorMuted = false;
   let currentOtherSpeakerName = null;
 
   const stats = (callRecord.stats = callRecord.stats || {
@@ -759,8 +760,13 @@ export function createGeminiSession({
       } else if (currentSpeaker === 'ai' && currentTurnMuted) {
         // Muted from its first words (e.g. "{pause} Yes, this is Alex"): the other side heard
         // none of it, so it must not count as said. Length only, never the words.
-        callRecord.events.push({ time: now, type: 'stage_direction_dropped', chars: text.length });
-        live.noteUnheardTurn();
+        if (currentTurnFloorMuted) {
+          // Muted by the app: the app's hand-back note tells the model, not the unheard-turn note.
+          callRecord.events.push({ time: now, type: 'muted_turn_dropped', chars: text.length });
+        } else {
+          callRecord.events.push({ time: now, type: 'stage_direction_dropped', chars: text.length });
+          live.noteUnheardTurn();
+        }
       } else {
         const entry = {
           time: now,
@@ -792,6 +798,7 @@ export function createGeminiSession({
     currentSpeaker = null;
     currentText = '';
     currentTurnMuted = false;
+    currentTurnFloorMuted = false;
     aiTurnInProgress = false;
   };
 
@@ -886,6 +893,12 @@ export function createGeminiSession({
 
   const sendHiddenTurn = (text) => {
     if (closed || !geminiReady) return;
+    // Deaf or mute: the app holds the line. No engine note (probe, check-in, reply-now,
+    // mid-sentence wake, greet, sorry) goes out; the app's hand-back note follows the switch back.
+    if (!aiHears || !aiSpeaks) {
+      callRecord.events.push({ time: new Date().toISOString(), type: 'hidden_note_held' });
+      return;
+    }
     sendToGemini({
       clientContent: {
         turns: [{ role: 'user', parts: [{ text }] }],
@@ -925,6 +938,8 @@ export function createGeminiSession({
    */
   const sendAppHiddenTurn = (text) => {
     if (closed || !geminiReady || typeof text !== 'string' || !text) return false;
+    // False while deaf or mute, so the app keeps the note until it hands the line back.
+    if (!aiHears || !aiSpeaks) return false;
     sendHiddenTurn(text);
     return true;
   };
@@ -2132,6 +2147,7 @@ export function createGeminiSession({
           }
           // Mute: the turn is never heard, so it is never finalized (same as a stage direction).
           appendTranscript('ai', delta, { muted: startsMuted || !aiSpeaks });
+          if (!aiSpeaks) currentTurnFloorMuted = true; // after: appendTranscript may flush the previous turn
           aiTurnInProgress = true;
           live.onModelActivity({ via: 'transcript' });
           noteBargeSentence(delta);
@@ -2307,6 +2323,15 @@ export function createGeminiSession({
                 id: fn.id,
                 name: fn.name,
                 response: { result: `Speaker labeled as: ${name || 'unknown'}` },
+              });
+            } else if (fn.name === 'end_call' && (!aiHears || !aiSpeaks)) {
+              // The app holds the line (member talking, or a secret going out): never hang up on them.
+              callRecord.events.push({ time: new Date().toISOString(), type: 'end_call_blocked', reason: aiHears ? 'muted' : 'deaf' });
+              notifyUpdate();
+              responses.push({
+                id: fn.id,
+                name: fn.name,
+                response: { result: 'Not ended: the app has the line right now. Wait until it hands the call back.' },
               });
             } else if (fn.name === 'end_call') {
               const reason = fn.args?.reason || 'completed';
