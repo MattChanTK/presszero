@@ -2,6 +2,12 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-05 Floor switches: AI deaf / mute without closing the session (APP-004)
+- `setHearing(bool)` / `setSpeaking(bool)` (+ `hearing()` / `speaking()`) on the bridge. Deaf: caller audio dropped before Gemini, the VAD and every buffer; open activity closed; late input transcripts dropped. Mute: queued line audio cleared; model audio, `send_dtmf` and `end_call` never act on the line; muted AI turns are not kept (`muted_turn_dropped`).
+- While deaf or mute no engine hidden note goes out (`hidden_note_held`) and the app's `sendHiddenTurn` returns false. `liveness.setPaused` stops nudges and probe timeouts, and restarts every silence clock on resume.
+- Decisions: `set_phase`, `ack` and `set_speaker_name` stay allowed while the app holds the floor (they change no line audio and keep the phase and names right for the hand back). No `audioStreamEnd`: automatic activity detection is off, so closing the activity is the equivalent. The app sends a fixed hand-back note on `setSpeaking(true)`.
+- Commits: 408a127, 3583913.
+
 ## 2026-12-03 Dropped APP-002 live call transfer (PR 3 closed)
 - PR 3 (`feat/live-call-transfer`, `9bd126e`, `30b6073`) closed unmerged. It shares no history with `main`, and the engine no longer transfers calls: the app passes `transfer_to_user` in `extraTools` and answers it in `onToolCall` with `defer` (see README and `docs/ARCHITECTURE.md`).
 - Kept as references for the app's handoff (presszero-app APP-010): private whisper to the user before bridging (`HANDOFF_TO_NUMBER`), and "Press 1 to accept" so carrier voicemail can't take the call (`HANDOFF_REQUIRE_ACCEPT`).

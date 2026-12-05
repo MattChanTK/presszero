@@ -976,4 +976,165 @@ for (const [label, options, asks] of [
   }
 }
 
+// setHearing / setSpeaking: the app's floor switches keep the session up.
+{
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  const callRecord = record();
+  const events = [];
+  const lineAudio = [];
+  let t = 0;
+  let ws = null;
+  const session = createGeminiBridge({
+    callRecord,
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    logTranscripts: false,
+    now: () => t,
+    onEvent: (event) => events.push(event),
+    transport: { sendAudio: (payload) => lineAudio.push(payload), clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  const audioSent = () => ws.sent.filter((m) => m.realtimeInput?.audio).length;
+  const push = (frames) => {
+    for (let i = 0; i < frames; i++) {
+      t += 20;
+      session.pushMulaw8k(loud);
+    }
+  };
+
+  assert.equal(session.hearing(), true);
+  assert.equal(session.speaking(), true);
+  push(20);
+  assert.ok(audioSent() > 0, 'hearing: caller audio reaches Gemini');
+  assert.ok(ws.sent.some((m) => m.realtimeInput?.activityStart), 'caller activity opened');
+
+  // Deaf
+  assert.equal(session.setHearing(false), true);
+  assert.equal(session.setHearing(false), false, 'no change, no event');
+  assert.ok(ws.sent.at(-1).realtimeInput?.activityEnd, 'deafen closes the open activity');
+  const sentBeforeDeaf = ws.sent.length;
+  push(200);
+  ws.receive({ serverContent: { inputTranscription: { text: 'your pin is 4 8 2 1' } } });
+  ws.receive({ serverContent: { turnComplete: true } });
+  assert.equal(ws.sent.length, sentBeforeDeaf, 'deaf: nothing at all goes to Gemini');
+  assert.equal(JSON.stringify(callRecord).includes('4 8 2 1'), false, 'deaf: late transcript not in the record');
+  assert.equal(JSON.stringify(events).includes('4 8 2 1'), false, 'deaf: nor on screen');
+  assert.equal(ws.readyState, WebSocket.OPEN, 'session stays up');
+  assert.deepEqual(events.filter((e) => e.type === 'floor').at(-1), { type: 'floor', hears: false, speaks: true });
+
+  // Hearing again: new audio flows, nothing from the deaf window was buffered.
+  const audioBefore = audioSent();
+  session.setHearing(true);
+  push(10);
+  const newBatches = ws.sent.filter((m) => m.realtimeInput?.audio).slice(audioBefore);
+  assert.ok(newBatches.length > 0, 'hearing again: audio flows');
+  const framesAfter = newBatches.reduce((n, m) => n + Buffer.from(m.realtimeInput.audio.data, 'base64').length / 640, 0);
+  // 10 new frames (+1 barge lead-in replay); the 200 deaf frames would show here.
+  assert.ok(framesAfter < 20, "no deaf-window frames were queued for later");
+
+  // Mute
+  t += 5000;
+  assert.equal(session.setSpeaking(false), true);
+  const lineBefore = lineAudio.length;
+  ws.receive({
+    serverContent: {
+      outputTranscription: { text: 'Sure, one moment.' },
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  ws.receive({ toolCall: { functionCalls: [{ id: 'd1', name: 'send_dtmf', args: { digits: '1' } }] } });
+  ws.receive({ serverContent: { turnComplete: true } });
+  assert.equal(lineAudio.length, lineBefore, 'mute: no model audio or tones on the line');
+  assert.equal(callRecord.transcript.some((row) => row.text.includes('one moment')), false, 'mute: unheard AI turn not kept');
+  const dtmfReply = ws.sent.flatMap((m) => m.toolResponse?.functionResponses ?? []).find((r) => r.id === 'd1');
+  assert.match(dtmfReply.response.result, /Not sent/);
+  assert.ok(callRecord.events.some((e) => e.type === 'dtmf_blocked'));
+
+  session.setSpeaking(true);
+  ws.receive({
+    serverContent: {
+      outputTranscription: { text: 'Back now.' },
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  ws.receive({ serverContent: { turnComplete: true } });
+  assert.ok(lineAudio.length > lineBefore, 'speaking again: audio plays');
+  assert.ok(callRecord.transcript.some((row) => row.speaker === 'ai' && row.text === 'Back now.'));
+  assert.deepEqual(
+    callRecord.events.filter((e) => e.type === 'floor_switch').map((e) => [e.hears, e.speaks]),
+    [[false, true], [true, true], [true, false], [true, true]]
+  );
+
+  // end_call never hangs up on the member while the app holds the line, in either mode.
+  for (const [mode, flip] of [['deaf', (on) => session.setHearing(on)], ['muted', (on) => session.setSpeaking(on)]]) {
+    flip(false);
+    ws.receive({ toolCall: { functionCalls: [{ id: `end-${mode}`, name: 'end_call', args: { reason: 'done' } }] } });
+    const endReply = ws.sent.flatMap((m) => m.toolResponse?.functionResponses ?? []).find((r) => r.id === `end-${mode}`);
+    assert.match(endReply.response.result, /Not ended/, `${mode}: end_call refused`);
+    assert.ok(callRecord.events.some((e) => e.type === 'end_call_blocked' && e.reason === mode));
+    assert.equal(callRecord.events.some((e) => e.type === 'end_call'), false, `${mode}: no hangup scheduled`);
+    flip(true);
+  }
+
+  session.close();
+}
+
+// Deaf through a quiet stretch: the check-in that would fire never goes to Gemini; hearing again it can.
+for (const deaf of [false, true]) {
+  const pcm24k = Buffer.alloc(960);
+  for (let i = 0; i < 480; i++) pcm24k.writeInt16LE(1000, i * 2);
+  let ws = null;
+  const session = createGeminiBridge({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    logTranscripts: false,
+    theirSilenceMs: 150,
+    modelBusyWindowMs: 10,
+    phaseAskExchanges: 0,
+    transport: { sendAudio() {}, clear() {}, isOpen: () => true },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start({ streamSid: 'local' });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  ws.receive({
+    serverContent: {
+      outputTranscription: { text: 'Is anyone there?' },
+      modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm24k.toString('base64') } }] },
+    },
+  });
+  ws.receive({ serverContent: { turnComplete: true } });
+  if (deaf) {
+    session.setHearing(false);
+    assert.equal(session.sendHiddenTurn('app note'), false, 'app note refused while deaf, so the app keeps it');
+  }
+  const before = ws.sent.length;
+  await wait(600);
+  const notes = ws.sent.slice(before).filter((m) => m.clientContent);
+  if (deaf) {
+    assert.equal(ws.sent.length, before, 'deaf: zero messages to Gemini through the quiet stretch');
+    session.setHearing(true);
+    assert.equal(session.sendHiddenTurn('hand back'), true, 'hand-back note goes once the AI hears');
+  } else {
+    assert.ok(notes.length > 0, 'control: hearing, the same quiet stretch sends a check-in');
+  }
+  session.close();
+}
+
 console.log('Bridge events and barge-in off passed.');

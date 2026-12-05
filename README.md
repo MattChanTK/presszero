@@ -165,6 +165,8 @@ session.start({ streamSid: 'local' });
 session.pushMulaw8k(callerMulaw8kBase64); // or session.pushPcm16k(pcm16le)
 session.playLineAudio(blindMulaw8k); // clears model audio, then the line only
 session.replyTool({ id, name, response }); // true when sent. A hard-blocked field_type throws.
+session.setHearing(false); // AI deaf: no caller audio or transcript reaches Gemini; session stays up
+session.setSpeaking(false); // AI mute: nothing it says reaches the line
 session.interrupt(); // with caller audio: cut in. With none: clear playback only.
 ```
 

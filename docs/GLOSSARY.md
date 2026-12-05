@@ -6,6 +6,7 @@ One name per thing, so a bug report, ticket or chat can point at it without a sc
 |---|---|---|
 | IVR | Automated phone menu ("press 1 for…") the agent navigates | `send_dtmf` in src/gemini_bridge.js |
 | DTMF | Keypad tones sent in-band as audio (`0-9 * #`, `w` = pause) | `synthesizeDtmfMulawChunks` in src/audio.js |
+| Deaf / mute (AI) | App floor switches: deaf = no caller audio or transcript reaches Gemini; mute = nothing the AI says reaches the line. The session stays up | `setHearing` / `setSpeaking` in src/gemini_bridge.js |
 | Goal / context | What the call must achieve / the brief the voice agent gets; nothing else is shared with it | src/call.js, src/mcp_server.js |
 | Call log | Live Markdown + JSON transcript in `logs/<timestamp>_<callId>.*` | src/gemini_bridge.js |
 | Hold music | Collapsed into one `*(Hold music)*` caption in call logs | src/gemini_bridge.js |

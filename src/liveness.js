@@ -185,6 +185,8 @@ export function createLiveness(opts = {}) {
     reconnecting: false,
     geminiReady: false,
   };
+  // The app holds the floor (AI deaf or mute): no nudges, no probe timeouts, clocks restart on resume.
+  let paused = false;
 
   const probeAnswerLatencies = [];
   const counters = {
@@ -389,6 +391,40 @@ export function createLiveness(opts = {}) {
       if (flags.geminiReady != null) runtime.geminiReady = Boolean(flags.geminiReady);
     },
 
+    /**
+     * Pause while the app holds the floor (secret moment, Take Over). Paused: tick sends no
+     * probe, check-in or note and no probe times out. Resume restarts every silence clock,
+     * so the time the AI was away never counts as the other side or the model owing a turn.
+     */
+    setPaused(next) {
+      const want = Boolean(next);
+      if (want === paused) return false;
+      paused = want;
+      if (paused) {
+        pushEvent({ type: 'liveness_paused', phase });
+        return true;
+      }
+      const at = now();
+      if (probing || status === 'probing' || status === 'check_in') {
+        probing = null;
+        checkInSentAt = null;
+        status = armedTheyOwe ? 'they_owe' : callerUnanswered ? 'gemini_owes' : 'healthy';
+      }
+      speechBurst = false;
+      heardTranscriptSpeech = false;
+      lastLoudAt = null;
+      burstStartedAt = null;
+      burstCounted = false;
+      if (theyOweSince != null) theyOweSince = at;
+      if (heldTheyOweSince != null) heldTheyOweSince = at;
+      if (geminiOwesSince != null) geminiOwesSince = at;
+      if (holdSpeechEndedAt != null) holdSpeechEndedAt = at;
+      pushEvent({ type: 'liveness_resumed', phase });
+      return true;
+    },
+
+    isPaused: () => paused,
+
     onCallerEnergy(rms) {
       if (typeof rms !== 'number' || !Number.isFinite(rms)) return;
       if (rms < cfg.speechRmsThreshold) return;
@@ -535,6 +571,7 @@ export function createLiveness(opts = {}) {
     },
 
     tick() {
+      if (paused) return;
       const at = now();
       const actionsBefore = pendingActions.length;
       if (

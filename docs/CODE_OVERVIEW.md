@@ -52,7 +52,7 @@ For other Node.js apps, `presszero` / `presszero/gemini-bridge` export `createGe
 | [`src/tunnel.js`](code/tunnel.md) | `startPublicTunnel`: named cloudflared (`CLOUDFLARE_TUNNEL_TOKEN` + `PUBLIC_URL`), else Quick Tunnel, else localhost.run. Package entry `presszero/tunnel` | tunnel autostart |
 | `src/config.js` | Tracked non-secret defaults (`DEFAULT_GEMINI_LIVE_MODEL`, `DEFAULT_GEMINI_VOICE`, `DEFAULT_GEMINI_LANGUAGE`, `DEFAULT_PORT`, `DEFAULT_MAX_MINUTES`) | default model, voice, language, port, timeout |
 | [`src/server.js`](code/server.md) | HTTP + WebSocket server on `PORT` (8787): TwiML webhook, Twilio Media Stream socket, hands audio to the bridge | webhook routes, stream handling |
-| [`src/liveness.js`](design/LIVENESS.md) | Probe/phase/check-in timers, the one owner of hidden notes (reply probe, hold phase check, ivr phase ask, check-ins, not-heard note). No sockets. | when to probe, hold, check-in wording, reconnect streak |
+| [`src/liveness.js`](design/LIVENESS.md) | Probe/phase/check-in timers, the one owner of hidden notes (reply probe, hold phase check, ivr phase ask, check-ins, not-heard note); `setPaused` while the app holds the floor. No sockets. | when to probe, hold, check-in wording, reconnect streak |
 | [`src/gemini_bridge.js`](code/gemini-bridge.md) | Gemini Live session: system prompt, tools `send_dtmf`, `set_phase`, `ack`, `set_speaker_name`, `end_call`, barge-in, goAway close-then-resume, callback `transport` or Twilio `attachTwilio` (one ingest path), live transcript logs to `logs/` | agent behaviour, prompts, tools, log format, package API |
 | [`src/audio.js`](code/audio.md) | pure-JS μ-law 8k <-> PCM 16k/24k transcoding, resample helpers, DTMF tone synthesis. Package entry `presszero/audio` | audio formats, DTMF |
 | [`src/mcp_server.js`](code/mcp-server.md) | zero-dep stdio MCP server: `place_phone_call` (async), `list_call_logs`, `read_call_log` | MCP tools |
@@ -61,5 +61,5 @@ For other Node.js apps, `presszero` / `presszero/gemini-bridge` export `createGe
 | `src/test_gemini_bridge.js` | Gemini bridge VAD, silence, hold-music, probe, reconnect, playback-mark hangup (run by `kit/tools/check.sh`) | |
 | `src/test_liveness.js` | Liveness timers and the Air Canada hold replay (run by `kit/tools/check.sh`) | |
 | `src/test_package_exports.js` | Self-import of `presszero`, `presszero/audio`, `presszero/gemini-bridge`, `presszero/tunnel` (run by `kit/tools/check.sh`) | |
-| `src/test_bridge_events.js` | `bargeIn: false`, `interrupt()`, live `onEvent`, hard-blocked fields, blind line audio (run by `kit/tools/check.sh`) | |
+| `src/test_bridge_events.js` | `bargeIn: false`, `interrupt()`, live `onEvent`, hard-blocked fields, blind line audio, `setHearing` / `setSpeaking` (run by `kit/tools/check.sh`) | |
 | `src/test_tunnel.js` | Named, quick, and fallback tunnel start with a fake spawn (run by `kit/tools/check.sh`) | |
