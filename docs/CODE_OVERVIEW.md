@@ -59,7 +59,7 @@ For other Node.js apps, `presszero` / `presszero/gemini-bridge` export `createGe
 | `src/test_audio.js` | assert-based audio + DTMF tests (run by `kit/tools/check.sh`) | |
 | `src/test_mcp_server.js` | zero-dep stdio MCP JSON-RPC + log tool tests (run by `kit/tools/check.sh`) | |
 | `src/test_gemini_bridge.js` | Gemini bridge VAD, silence, hold-music, probe, reconnect, playback-mark hangup (run by `kit/tools/check.sh`) | |
-| `src/test_liveness.js` | Liveness timers and the Air Canada hold replay (run by `kit/tools/check.sh`) | |
+| `src/test_liveness.js` | Liveness timers and the airline hold replay (run by `kit/tools/check.sh`) | |
 | `src/test_package_exports.js` | Self-import of `presszero`, `presszero/audio`, `presszero/gemini-bridge`, `presszero/tunnel` (run by `kit/tools/check.sh`) | |
 | `src/test_bridge_events.js` | `bargeIn: false`, `interrupt()`, live `onEvent`, hard-blocked fields, blind line audio, `setHearing` / `setSpeaking` (run by `kit/tools/check.sh`) | |
 | `src/test_tunnel.js` | Named, quick, and fallback tunnel start with a fake spawn (run by `kit/tools/check.sh`) | |

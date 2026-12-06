@@ -2,9 +2,21 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-06 Adopter docs: pick your path, safety, CONTRIBUTING, SECURITY
+- README: "Pick your path" table (MCP server, CLI, package), longer Safety & Compliance (AI disclosure, TCPA note, consent, cost limits, caller ID), repo layout note that `kit/`, `AGENTS.md`, `.claude/`, `.gemini/` are maintainer tooling.
+- New `CONTRIBUTING.md` (setup, free tests, PR rules, layout) and `SECURITY.md` (private reporting, scope, safe running).
+- CHEATSHEET title no longer names the old local folder. `kit.env`: unused iOS add-on block removed.
+- Decision: keep `kit/` and `AGENTS.md` public and explain them, rather than hide them.
+
+## 2026-12-06 Public repo scrub: role terms, no personal paths
+- AGENTS.md, CHANGELOG, LIVENESS, TESTING: the owner's first name replaced with "the owner" (same term as `kit/roles/staff-engineer.md`).
+- CHEATSHEET: Mac-specific absolute paths replaced with `<path-to-presszero>`.
+- Airline name dropped from docs, test and comments ("airline hold call"). Call IDs kept: opaque local log IDs, they reveal nothing and keep notes traceable.
+- History checked before going public: no keys, real phone numbers, logs or env files ever committed. No rewrite needed.
+
 ## 2026-12-05 dev-kit v1.6.2: Staff Engineer section
 - kit/ updated v1.1.0 -> v1.6.2 (optional suites via `ci_suites.sh`, opt-in commit trailer now upstream so the local kit edit from #20 is dropped, select_xcode fix, new `kit/roles/staff-engineer.md` playbook). `KIT_ATTRIBUTION=""` still means no trailer.
-- AGENTS.md: "Staff Engineer (optional)" section so any agent knows the term (lead session Matthew names; approves plans, push and PRs, reviews code; Matthew keeps merges, paid actions, accounts and keys, production) and offers it once on multi-session work.
+- AGENTS.md: "Staff Engineer (optional)" section so any agent knows the term (lead session the owner names; approves plans, push and PRs, reviews code; the owner keeps merges, paid actions, accounts and keys, production) and offers it once on multi-session work.
 
 ## 2026-12-05 Floor switches: AI deaf / mute without closing the session (APP-004)
 - `setHearing(bool)` / `setSpeaking(bool)` (+ `hearing()` / `speaking()`) on the bridge. Deaf: caller audio dropped before Gemini, the VAD and every buffer; open activity closed; late input transcripts dropped. Mute: queued line audio cleared; model audio, `send_dtmf` and `end_call` never act on the line; muted AI turns are not kept (`muted_turn_dropped`).
@@ -25,7 +37,7 @@ Newest first. Each entry: date, what was built, decisions, lessons, commit hashe
 - `createGeminiBridge({ transport, ... })` takes `sendAudio` / `clear` / `mark` / `isOpen` and caller audio via `pushMulaw8k` or `pushPcm16k`. `attachTwilio` calls those same functions and installs the Media Stream JSON transport. `src/call.js` and `src/server.js` import `presszero/gemini-bridge`. PR 16 constants unchanged (`ACTIVITY_END_SILENCE_MS` 400, `BARGE_SUSTAIN_MS` 1000, `BARGE_IN_MAX_GRACE_MS` 500). `src/test_package_exports.js` imports the package name.
 
 ## 2026-12-02 Caller turn ends at 400ms, and a test goAway flag
-- `ACTIVITY_END_SILENCE_MS` is 400. Matthew chose that after call `680c2f7d5e92` (6.5 min, fruits heard, 11 barge caps, turn latency p50 748ms).
+- `ACTIVITY_END_SILENCE_MS` is 400. The owner chose that after call `680c2f7d5e92` (6.5 min, fruits heard, 11 barge caps, turn latency p50 748ms).
 - `--test-goaway-after <sec>` and `TEST_GOAWAY_AFTER` fire the real goAway handover with `timeLeft` `60s` and log `gemini_go_away` `{synthetic:true}`. Off by default. `--test-goaway-every <sec>` or `TEST_GOAWAY_EVERY` repeats it. The new socket opens only after the old one has closed. `node src/test_goaway_server.js` drives that path with a local fake Gemini socket, no network and no keys.
 
 ## 2026-12-02 Caller words during the story, and a cancelled hangup stayed mute
@@ -51,7 +63,7 @@ Newest first. Each entry: date, what was built, decisions, lessons, commit hashe
 - After `end_call` the model said "The call has been successfully terminated." The tool reply is now silent ("Do not speak again."). If goodbye audio was already sent, or the one post-tool goodbye turn has finished, later model audio is not forwarded. Commit `4748180`.
 
 ## 2026-12-02 Barge-in stays, echo is harder to trigger, goAway closes first
-- Call `fe24dbe15245` on the `NO_INTERRUPTION` build: Matthew said "orange banana apple" over the bot. The model never heard it, kept talking, and never yielded. The prompt cannot fix a model that is not receiving the audio. `activityHandling` is `START_OF_ACTIVITY_INTERRUPTS` again. `serverContent.interrupted` sends Twilio `clear`. Caller media alone does not.
+- Call `fe24dbe15245` on the `NO_INTERRUPTION` build: the owner said "orange banana apple" over the bot. The model never heard it, kept talking, and never yielded. The prompt cannot fix a model that is not receiving the audio. `activityHandling` is `START_OF_ACTIVITY_INTERRUPTS` again. `serverContent.interrupted` sends Twilio `clear`. Caller media alone does not.
 - Start-of-speech is `START_SENSITIVITY_LOW` and `prefixPaddingMs` 400 (was high / 200). The Live API says a lower prefix is more sensitive and raises false positives. 400ms is longer than the junk one-word echoes (`Aí`, `pick`) and still inside a real phrase. End of speech stays `END_SENSITIVITY_HIGH` and 450ms. Constants are `LIVE_ACTIVITY_DETECTION`. After an interrupt the prompt says not to repeat the cut-off sentence, and to say "oh sorry, go ahead" only if that ack is needed.
 - Check-ins stay as already shipped: hidden note, varied wording, 12s, max 2, then `end_call`.
 - `goAway` on that call (`timeLeft` 300s) opened a second socket with the resumption handle while the first was still up. Gemini closed it `1008` `BidiGenerateContent session is already connected to an existing client` (`recovery: standby_aborted`). The handover now waits for `turnComplete` or a deadline well before `timeLeft` (`GOAWAY_TURN_WAIT_MS` 8000, `GOAWAY_TIMELEFT_MARGIN_MS` 15000), closes the old socket, then opens the new one with the latest handle. Caller audio during the gap is replayed. No wake unless the bot was mid-sentence. `goAway` is not a reconnect failure. Commit `94eaa53`.
@@ -62,7 +74,7 @@ Newest first. Each entry: date, what was built, decisions, lessons, commit hashe
 - Check-in silence is 12s (`theirSilenceMs`), still max 2, then a polite `end_call`. The bridge sends a hidden note telling the model to use its own short words and not repeat a prior check-in ("you still with me?", "hello?", "did I lose you?"). The fixed "Hello, are you still there?" line is gone. Both knobs stay in `LIVENESS_DEFAULTS`. Commit `aceec92`.
 
 ## 2026-12-02 Probe liveness replaces the deaf watchdog
-- Air Canada call `c4876334e6b6` died on hold. The deaf watchdog fired 9 times in 4 minutes while the socket was open and Gemini was correctly quiet. After 8 reconnects `MAX_TOTAL_RECONNECTS` hung up (`gemini_unrecoverable`). Each fresh session was forced to speak, so the bot said `[On hold]` seven times and apologised once.
+- Airline hold call `c4876334e6b6` died on hold. The deaf watchdog fired 9 times in 4 minutes while the socket was open and Gemini was correctly quiet. After 8 reconnects `MAX_TOTAL_RECONNECTS` hung up (`gemini_unrecoverable`). Each fresh session was forced to speak, so the bot said `[On hold]` seven times and apologised once.
 - One model-activity signal (audio forwarded to Twilio, output transcript, any tool including `ack` / `send_dtmf` / `set_phase`, or a server turn signal) clears a single reply-owed timer. A hidden `ack` probe runs only after the caller finishes a turn. No answer closes the socket and opens a fresh one. `hold` turns probes and check-ins off. A finished speech turn in hold gets one hidden phase check. In `human`, two spoken "are you still there?" nudges, then a polite `end_call`.
 - Reconnects use a failure window (4 in 60s, backoff 0/0.5/1/2/4s). A finished model turn or an answered probe clears it. `goAway` is not a failure. Reconnect stays silent unless audio was already playing. Caller audio during the gap is replayed, up to 60s. Bracket-only lines are dropped. `RECONNECT_APOLOGY_MS` stays only as the post-tool hangup grace.
 - `src/spike_liveness.js` is the Mac-only check that the live model calls `ack` without speaking (`NON_BLOCKING` + `SILENT`). Not run here. Design: `docs/design/LIVENESS.md`. Commits `f474393`, `63dd98e`.

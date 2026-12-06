@@ -1,12 +1,12 @@
 # Liveness: probe, phase, no reconnect cap
 
-Status: implemented on this branch. Matthew approved the design. Diagrams: `d1` to `d7` mermaid files in this folder. The original proposal referenced PNGs; those files were not in the upload, so the mermaid sources are the diagrams.
+Status: implemented on this branch. The owner approved the design. Diagrams: `d1` to `d7` mermaid files in this folder. The original proposal referenced PNGs; those files were not in the upload, so the mermaid sources are the diagrams.
 
 Controller: `src/liveness.js`. Wiring: `src/gemini_bridge.js`.
 
 ## 1. Why
 
-Air Canada call `c4876334e6b6` (9:07 to 9:11 PM PT, Dec 1) died on hold. The deaf watchdog fired 9 times in 4 minutes. Every fire was a false alarm: the socket was open and Gemini was correctly quiet. After 8 reconnects the fixed cap hung up (`gemini_unrecoverable`). Each reconnect forced the bot to speak. It said `[On hold]` seven times and apologised once.
+Airline hold call `c4876334e6b6` (4 minutes on hold) died on hold. The deaf watchdog fired 9 times in 4 minutes. Every fire was a false alarm: the socket was open and Gemini was correctly quiet. After 8 reconnects the fixed cap hung up (`gemini_unrecoverable`). Each reconnect forced the bot to speak. It said `[On hold]` seven times and apologised once.
 
 | Piece | Flaw |
 |---|---|
@@ -59,7 +59,7 @@ That signal clears the Gemini-owes timer, succeeds an in-flight probe, and start
 
 The timers are exclusive. Caller speech clears Gemini-owes until they finish.
 
-Caller turn end: RMS at or above `speechRmsThreshold` (350), then `callerEndQuietMs` (800) of quiet. Gemini's own end-of-activity also counts. Continuous loud audio never ends the turn, so it never probes. That is the Air Canada bug: the old watchdog treated loud hold audio as a freeze.
+Caller turn end: RMS at or above `speechRmsThreshold` (350), then `callerEndQuietMs` (800) of quiet. Gemini's own end-of-activity also counts. Continuous loud audio never ends the turn, so it never probes. That is the airline hold bug: the old watchdog treated loud hold audio as a freeze.
 
 ### 4.3 Hidden probe
 
@@ -165,7 +165,7 @@ Stats: `probesSent`, `probesAnswered`, `probeTimeouts`, `probeAnswerLatency` (p5
 
 Knobs on `createGeminiSession`, defaults in `LIVENESS_DEFAULTS`: `probeAfterMs` 5000, `probeAckMs` 3000, `probeMinGapMs` 20000, `callerEndQuietMs` 800, `modelBusyWindowMs` 2000, `theirSilenceMs` 12000, `stillThereMaxTries` 2, `holdSpeechGraceMs` 12000, `holdCheckMinGapMs` 60000, `pendingAudioMaxMs` 60000, `maxFailuresInWindow` 4, `failureWindowMs` 60000, `backoffMs` `[0, 500, 1000, 2000, 4000]`, `connectTimeoutMs` 8000, `speechRmsThreshold` 350, `initialPhase` `ivr`, `callerTurnOpenMs` 30000, `phaseAskExchanges` 2.
 
-`faultInjection: { dropGeminiOutputAfterMs }` ignores Gemini output on the first socket after that delay. Off by default. Not settable from the MCP server. For a live test Matthew runs himself.
+`faultInjection: { dropGeminiOutputAfterMs }` ignores Gemini output on the first socket after that delay. Off by default. Not settable from the MCP server. For a live test the owner runs by hand.
 
 Removed: `deafWatchdogMs`, `MAX_TOTAL_RECONNECTS`.
 
@@ -179,13 +179,13 @@ Removed: `deafWatchdogMs`, `MAX_TOTAL_RECONNECTS`.
 
 ## 8. Implementation plan
 
-Matthew asked for three phases, one PR, no merge.
+The owner asked for three phases, one PR, no merge.
 
 1. **Liveness core.** Single model-activity signal, `ack` probe, `set_phase`, hold rules, they-owe check-in. Commit `f474393`.
 2. **Recovery.** Failure window and backoff, healthy-turn reset, silent reconnect, 60s replay buffer, bracket strip. Commit `63dd98e`.
-3. **Verify and docs.** Air Canada replay, spike script, this design, changelog. This commit.
+3. **Verify and docs.** Airline hold replay, spike script, this design, changelog. This commit.
 
-Live calls (fun call, fault injection, another Air Canada hold) still need Matthew's yes. They are not part of this PR.
+Live calls (fun call, fault injection, another airline hold) still need the owner's yes. They are not part of this PR.
 
 ## 9. Deviations from the original proposal
 
