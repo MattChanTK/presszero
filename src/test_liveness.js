@@ -524,7 +524,7 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   }
 }
 
-// Air Canada c4876334e6b6. Nine deaf-watchdog fires were hold audio with a live socket.
+// Airline hold call c4876334e6b6. Nine deaf-watchdog fires were hold audio with a live socket.
 // Times are ms after connectedAt 2026-12-02T05:07:52.086Z. No phone numbers.
 {
   const connected = Date.parse('2026-12-02T05:07:52.086Z');
@@ -588,7 +588,7 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   const held = replay({ withholdPhase: false });
   const replyProbes = held.actions.filter((a) => a.kind === 'reply_owed');
   const phaseChecks = held.actions.filter((a) => a.kind === 'phase_check');
-  assert.equal(replyProbes.length, 0, 'hold must not probe the Air Canada music gaps');
+  assert.equal(replyProbes.length, 0, 'hold must not probe the airline hold music gaps');
   assert.ok(phaseChecks.length <= 1, 'at most one phase check for the speech announcement');
   assert.equal(held.actions.filter((a) => a.type === 'check_in' || a.type === 'end_politely').length, 0);
   assert.equal(held.actions.filter((a) => a.type === 'probe_timeout').length, 0);

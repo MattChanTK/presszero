@@ -2,7 +2,7 @@
 
 How to run the open-source phone caller yourself, without an AI in the loop.
 
-This repo lives at `/Users/matt/Projects/ai-phone-caller` on your Mac (GitHub: `MattChanTK/presszero`).
+Commands below run from your clone of `MattChanTK/presszero`; replace `<path-to-presszero>` with its absolute path.
 
 **Real calls cost Twilio and Gemini credit.** A dry run and `kit/tools/check.sh` do not dial and do not bill Twilio. The liveness spike (`node src/spike_liveness.js`) talks to Gemini only and costs a few cents; skip it unless you mean to.
 
@@ -17,7 +17,7 @@ node --version
 `node` is the JavaScript runtime. The number it prints is your installed version.
 
 ```bash
-cd /Users/matt/Projects/ai-phone-caller
+cd <path-to-presszero>
 npm install
 ```
 
@@ -146,7 +146,7 @@ npm run mcp
 Add it to a client with the absolute path to this file, for example:
 
 ```bash
-claude mcp add --scope user presszero -- node /Users/matt/Projects/ai-phone-caller/src/mcp_server.js
+claude mcp add --scope user presszero -- node <path-to-presszero>/src/mcp_server.js
 ```
 
 Or in `~/.cursor/mcp.json`:
@@ -156,7 +156,7 @@ Or in `~/.cursor/mcp.json`:
   "mcpServers": {
     "presszero": {
       "command": "node",
-      "args": ["/Users/matt/Projects/ai-phone-caller/src/mcp_server.js"]
+      "args": ["<path-to-presszero>/src/mcp_server.js"]
     }
   }
 }

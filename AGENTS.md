@@ -9,7 +9,7 @@ Words with a set meaning: docs/GLOSSARY.md. Read before naming things or writing
 ## Talk short (caveman mode)
 Applies to every coding agent and subagent (Claude, cloud agents, bots).
 - Agent to agent (subagents, handoffs, briefs, reports, PR notes for bots): caveman mode. As short as possible. Facts, SHAs, file:line, asks. No filler.
-- To Matthew: almost caveman, a bit more readable. Short plain sentences, key facts and asks only. No recaps.
+- To the owner: almost caveman, a bit more readable. Short plain sentences, key facts and asks only. No recaps.
 
 ## Keep sessions short (tokens)
 Every call re-reads the whole conversation, so long sessions cost the most. Auto-compact at 200k (`.claude/settings.json`).
@@ -28,18 +28,18 @@ Several sessions run at once; each works apart.
 - Tests, QA and uploads refuse to run in the protected checkout (`KIT_PROTECTED_CHECKOUT`).
 
 ## Merge gate
-No merge to main, no deploy, no release upload, without Matthew's yes. Docs-only changes may go straight to main.
-When Matthew says "merge" on a PR, that is the yes: wait for the required checks to go green, then merge without asking again. If a check fails, fix it or report it; don't merge red.
+No merge to main, no deploy, no release upload, without the owner's yes. Docs-only changes may go straight to main.
+When the owner says "merge" on a PR, that is the yes: wait for the required checks to go green, then merge without asking again. If a check fails, fix it or report it; don't merge red.
 Never merge with required checks red or missing. Required: `tests`.
 Ask first: push, deploy, anything that calls a paid API (placing a real call bills Twilio and Gemini), anything that changes live data.
 
 ## Staff Engineer (optional)
-"Staff Engineer" = a lead session Matthew names to run work across several sessions or PRs. It approves plans, push and PR opening, and reviews code; other sessions follow its directions. Matthew keeps merges, paid actions, his own accounts and keys, and production. Off until Matthew names one. When work spans several sessions or PRs, offer it once. Playbook: `kit/roles/staff-engineer.md`.
+"Staff Engineer" = a lead session the owner names to run work across several sessions or PRs. It approves plans, push and PR opening, and reviews code; other sessions follow its directions. The owner keeps merges, paid actions, their own accounts and keys, and production. Off until the owner names one. When work spans several sessions or PRs, offer it once. Playbook: `kit/roles/staff-engineer.md`.
 
 ## QA
 `kit/tools/qa.sh` is the single QA entry point: `smoke` (dev, dirty OK), `pr N` (one PR in a temp worktree), `batch N…` (stack PRs, layout check if UI changed), `release NAME` (GO or NO-GO). Commands come from kit.env (KIT_QA_*). `--print-plan` shows the steps. It never merges, pushes to main, uploads or calls paid APIs.
 Every heavy or light run takes a `kit/tools/lane.sh` slot, so parallel sessions queue instead of overloading the machine. Logs go to ~/qa-logs; the QA dashboard (ops add-on, not in this repo) shows lanes, logs and open PRs. Never paste or log its token.
-A layout-check failure (missing dump, timeout) is real: bring it to Matthew, don't rerun.
+A layout-check failure (missing dump, timeout) is real: bring it to the owner, don't rerun.
 
 ## Docs (keep them in this shape)
 - `README.md`: what it does, install, setup. Update when a feature changes.
