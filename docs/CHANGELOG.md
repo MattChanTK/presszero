@@ -2,6 +2,12 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-06 Adopter docs: pick your path, safety, CONTRIBUTING, SECURITY
+- README: "Pick your path" table (MCP server, CLI, package), longer Safety & Compliance (AI disclosure, TCPA note, consent, cost limits, caller ID), repo layout note that `kit/`, `AGENTS.md`, `.claude/`, `.gemini/` are maintainer tooling.
+- New `CONTRIBUTING.md` (setup, free tests, PR rules, layout) and `SECURITY.md` (private reporting, scope, safe running).
+- CHEATSHEET title no longer names the old local folder. `kit.env`: unused iOS add-on block removed.
+- Decision: keep `kit/` and `AGENTS.md` public and explain them, rather than hide them.
+
 ## 2026-12-06 Public repo scrub: role terms, no personal paths
 - AGENTS.md, CHANGELOG, LIVENESS, TESTING: the owner's first name replaced with "the owner" (same term as `kit/roles/staff-engineer.md`).
 - CHEATSHEET: Mac-specific absolute paths replaced with `<path-to-presszero>`.

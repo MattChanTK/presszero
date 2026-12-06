@@ -4,6 +4,16 @@
 
 Give it a phone number, a goal, and an optional brief — it dials out, navigates automated IVR phone trees with in-band DTMF tones, waits silently on hold, talks naturally to human reps, and saves full speaker-labeled transcripts + structured summaries to `logs/`.
 
+## Pick your path
+
+| You want to… | Start here | You run |
+| :--- | :--- | :--- |
+| Let an AI agent (Claude Code, Cursor, Claude Desktop…) make calls for you | [MCP Server](#mcp-server-use-from-any-ai-agent) | `src/mcp_server.js` over stdio |
+| Place a call from a terminal or script | [CLI Usage](#cli-usage) | `node src/call.js` |
+| Put the Gemini Live phone brain inside your own Twilio app | [Using as a package](#using-as-a-package) | `presszero/gemini-bridge`, `presszero/audio`, `presszero/tunnel` |
+
+The MCP server and CLI need everything in [Prerequisites](#prerequisites). The package needs only a Gemini key; your app brings its own telephony.
+
 ## Features
 
 - **Native Speech-to-Speech (Gemini Live API):** Direct audio streaming (`8 kHz μ-law` ↔ `16/24 kHz PCM`) with no STT → LLM → TTS cascade latency.
@@ -208,9 +218,21 @@ Add to your MCP config (`~/.cursor/mcp.json`, `claude_desktop_config.json`, or p
 
 ## Safety & Compliance
 
-- **Always confirm before dialing** when driving this tool from an AI agent.
-- **Never put SSNs, passwords, or full card/bank numbers** in `--context` or brief files.
-- **Call recording / transcription laws:** Ensure you comply with local one-party or two-party consent laws when logging transcripts.
+You are responsible for every call this tool places. Not legal advice; check the rules where you and the callee are.
+
+- **Confirm before dialing** when an AI agent drives the MCP server. `place_phone_call` dials straight away.
+- **AI disclosure:** the default prompt says the agent is an AI assistant calling on someone's behalf, but it does not announce that on its own. If your jurisdiction or use requires disclosure, put it in `--goal` (for example "Say you are an AI assistant at the start of the call"). In the US, the FCC treats AI-generated voices as "artificial" under the TCPA, which limits calls to consumers without consent.
+- **Call businesses, not people at scale.** This is built for one-off errand calls (hours, quotes, bookings, support lines). Do not use it for marketing, robocalls, or calls to emergency numbers.
+- **Recording and transcripts:** every call writes a full transcript to `logs/` (git-ignored). Follow one-party / two-party consent laws, and treat `logs/` as personal data.
+- **Secrets stay out of the brief.** Never put SSNs, passwords, PINs, or full card/bank numbers in `--context` or brief files.
+- **Cost limits:** `--max-minutes` (default 30) hangs up runaway calls. Set a spend limit in your Twilio and Google Cloud consoles too.
+- **Caller ID:** only use a `TWILIO_FROM_NUMBER` you own or have verified.
+
+## Contributing and repo layout
+
+Bug reports and PRs are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md).
+
+Only `src/` ships in the package. `kit/`, `kit.env`, `AGENTS.md` (`CLAUDE.md` links to it), `.claude/`, `.gemini/` and most of `docs/` are the maintainer's dev tooling and notes for coding agents; you can ignore them to use PressZero.
 
 ## License
 

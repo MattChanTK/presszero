@@ -1,4 +1,4 @@
-# PressZero CLI cheatsheet (ai-phone-caller)
+# PressZero CLI cheatsheet
 
 How to run the open-source phone caller yourself, without an AI in the loop.
 
