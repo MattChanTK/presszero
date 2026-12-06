@@ -8,3 +8,5 @@ Unbuilt work in priority order (the owner reviews the order). Each item's detail
 |---|---|---|---|---|
 | [APP-001](backlog/APP/APP-001.md) | Dual-transport local audio (BlackHole / PulseAudio + callback) | — | High | M |
 | [APP-003](backlog/APP/APP-003.md) | Warm standby / shadow-listener Gemini Live socket for instant failover | — | Medium | M |
+| [SEC-001](backlog/SEC/SEC-001.md) | Check Twilio's request signature on TwiML and media stream | — | High | S |
+| [APP-011](backlog/APP/APP-011.md) | AI says it's an AI when asked (optional opener) | — | Medium | S |
