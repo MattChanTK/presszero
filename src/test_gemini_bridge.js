@@ -163,7 +163,9 @@ for (const sample of [
   assert.equal(callRecord.transcript[0].type, 'hold_music');
   assert.equal(callRecord.transcript[0].text, '(Hold music)');
   assert.equal(callRecord.transcript[0].count, 2);
-  assert.equal(updates, 2);
+  // Two music turns plus the engine's own move to hold (APP-006).
+  assert.equal(callRecord.phase, 'hold');
+  assert.equal(updates, 3);
 
   // Real speech from 'them' is logged
   geminiWs.receive({ serverContent: { inputTranscription: { text: 'Thanks for holding.' } } });
@@ -173,7 +175,7 @@ for (const sample of [
     { speaker: callRecord.transcript[1].speaker, text: callRecord.transcript[1].text },
     { speaker: 'them', text: 'Thanks for holding.' }
   );
-  assert.equal(updates, 3);
+  assert.equal(updates, 4);
 
   twilioWs.emit('close');
   assert.equal(finished, true);

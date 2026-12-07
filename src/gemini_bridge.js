@@ -444,6 +444,7 @@ export function createGeminiSession({
   callerEndQuietMs,
   modelBusyWindowMs,
   theirSilenceMs,
+  toolWaitNoteMs,
   stillThereMaxTries,
   holdSpeechGraceMs,
   holdCheckMinGapMs,
@@ -658,6 +659,7 @@ export function createGeminiSession({
     ...defined('callerEndQuietMs', callerEndQuietMs),
     ...defined('modelBusyWindowMs', modelBusyWindowMs),
     ...defined('theirSilenceMs', theirSilenceMs),
+    ...defined('toolWaitNoteMs', toolWaitNoteMs),
     ...defined('stillThereMaxTries', stillThereMaxTries),
     ...defined('holdSpeechGraceMs', holdSpeechGraceMs),
     ...defined('holdCheckMinGapMs', holdCheckMinGapMs),
@@ -766,6 +768,13 @@ export function createGeminiSession({
           });
           emitEvent({ type: 'transcript', speaker: 'system', text: '(Hold music)', partial: false });
           if (logTranscripts) console.log('[THEM] (Hold music)');
+        }
+        // Hold music means hold: the engine sets the phase itself, so its hold rules apply
+        // even if the model forgets set_phase. The model sets human when a person speaks.
+        if (live.requestPhase('hold', 'engine').changed) {
+          callRecord.phase = live.phase();
+          drainLiveness();
+          emitState();
         }
         notifyUpdate();
       } else if (currentSpeaker === 'ai' && isBracketOnlyText(text)) {
