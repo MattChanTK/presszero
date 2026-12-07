@@ -2,6 +2,14 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-07 AI no longer goes quiet on a person; transcript-gap log
+- Bug (two real presszero-app calls): the rep kept talking ("are you there?") and the AI stayed silent until the member took over and handed back. Gemini sent turn signals (`voiceActivity`, `turnComplete`, `generationComplete`, `waitingForInput`) with no words. Each one counted as model activity and cleared Gemini-owes, so no reply probe ever went out.
+- `liveness.onModelActivity`: in phase `human`, `via: 'turn'` no longer clears a reply owed. It still starts the busy window and still answers an in-flight probe. `ivr` unchanged (a silent turn is the model waiting out a menu). In `hold` an empty turn no longer cancels a pending phase check.
+- Hold: input transcription stopped mid-call on both calls, and the hold phase check only armed on a transcribed speech turn. A finished burst with no transcript now arms it too if it is voice length (400 ms to 8 s; hold music runs longer). `holdCheckMinGapMs` still limits it.
+- `gemini_bridge.js`: `transcript_gap` event (`TRANSCRIPT_GAP_TURNS` 3) with audio-path counts only, to find why transcription stops. Cause still unknown: audio did reach the server (the member heard the rep).
+- Decision: LIVENESS.md "a silent turnComplete is the model answering" now holds only outside phase `human`.
+- Tests: `test_liveness.js` (empty turns then reply probe, fails on the old code; ivr unchanged; voice-only hold burst arms the check, click does not, model audio cancels it), `test_gemini_bridge.js` (transcript_gap once per gap, counts only, reset by a transcript).
+
 ## 2026-12-07 First-turn backstop: AI speaks within ~2s of answer
 - Problem (presszero-app APP-008): when the caller spoke first, their sound cancelled the greet kick and nothing capped the wait. First AI audio came 3.3-8.3s after answer (median 5.6s).
 - `gemini_bridge.js`: new first-turn backstop. `FIRST_TURN_BACKSTOP_MS` 1800 after the stream starts, waits `BACKSTOP_QUIET_MS` 700 of line quiet (longer than a pause inside an IVR prompt), then sends `FIRST_TURN_KICK_TEXT` once. It fires in any phase, and most calls start in an IVR, so the kick lets the model stay silent: live person -> one short line; recording, menu or hold -> say nothing. Event `first_turn_backstop` (`waitedMs`). Options `firstTurnBackstopMs` (0 = off), `backstopQuietMs`.

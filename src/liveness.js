@@ -39,6 +39,11 @@ export const LIVENESS_DEFAULTS = {
   phaseAskExchanges: 2,
 };
 
+// Hold: a burst with no transcript arms the phase check only if it is voice length: longer than a
+// click, shorter than a stretch of hold music.
+const HOLD_VOICE_MIN_MS = 400;
+const HOLD_VOICE_MAX_MS = 8000;
+
 export const PROBE_REPLY_TEXT =
   'System liveness check, not from the caller. Call the `ack` tool now. Do not speak. Afterwards, reply to the caller only if their last message still needs a reply. Otherwise stay silent.';
 
@@ -173,6 +178,8 @@ export function createLiveness(opts = {}) {
   let burstStartedAt = null;
   let burstCounted = false;
   let lastModelActivityAt = null;
+  // Last audio, transcript or tool. An empty "turn done" signal is not here: it is not a reply.
+  let lastModelActedAt = null;
   let probing = null;
   let lastReplyProbeAt = null;
   let lastHoldCheckAt = null;
@@ -303,6 +310,9 @@ export function createLiveness(opts = {}) {
 
   function finishCallerTurn() {
     const hadSpeech = speechBurst || heardTranscriptSpeech;
+    // Energy-only burst of speech length: no transcript said music or silence for it.
+    const burstMs = burstStartedAt != null && lastLoudAt != null ? lastLoudAt - burstStartedAt : 0;
+    const voiceOnlyTurn = speechBurst && !heardTranscriptSpeech && burstMs >= HOLD_VOICE_MIN_MS && burstMs <= HOLD_VOICE_MAX_MS;
     speechBurst = false;
     heardTranscriptSpeech = false;
     lastLoudAt = null;
@@ -317,6 +327,10 @@ export function createLiveness(opts = {}) {
       if (themKind === 'speech' && !holdCheckArmedForTurn) {
         holdSpeechEndedAt = now();
         holdCheckArmedForTurn = true;
+      } else if (themKind == null && voiceOnlyTurn && holdSpeechEndedAt == null) {
+        // No transcript at all (transcription can stop mid-call): a finished voice-length burst still
+        // arms the phase check. holdCheckMinGapMs keeps it from repeating on every burst.
+        holdSpeechEndedAt = now();
       }
       return;
     }
@@ -534,8 +548,15 @@ export function createLiveness(opts = {}) {
       }
       const at = now();
       lastModelActivityAt = at;
-      if (holdSpeechEndedAt != null && at >= holdSpeechEndedAt) holdSpeechEndedAt = null;
-      const during = status === 'probing' ? 'probing' : status === 'gemini_owes' ? 'gemini_owes' : null;
+      // A turn signal (voiceActivity, turnComplete, generationComplete, waitingForInput) can come with
+      // no words at all. It shows the session is alive (busy window, probe answer). To a person it is
+      // not a reply: the debt stays, so the reply probe still fires. In ivr a silent turn is still the
+      // model choosing to wait out a menu. Hold keeps its phase check for the same reason.
+      const emptyTurn = via === 'turn';
+      const emptyTurnOwes = emptyTurn && phase === 'human';
+      if (!emptyTurn) lastModelActedAt = at;
+      if (!emptyTurn && holdSpeechEndedAt != null && at >= holdSpeechEndedAt) holdSpeechEndedAt = null;
+      const during = status === 'probing' ? 'probing' : status === 'gemini_owes' && !emptyTurnOwes ? 'gemini_owes' : null;
       if (!during) return;
       const event = { type: 'model_activity', via, during };
       if (tool) event.tool = tool;
@@ -690,7 +711,7 @@ export function createLiveness(opts = {}) {
       }
 
       if (phase === 'hold' && holdSpeechEndedAt != null && canNudge() && status !== 'probing') {
-        if (lastModelActivityAt != null && lastModelActivityAt >= holdSpeechEndedAt) {
+        if (lastModelActedAt != null && lastModelActedAt >= holdSpeechEndedAt) {
           holdSpeechEndedAt = null;
         } else if (at - holdSpeechEndedAt >= cfg.holdSpeechGraceMs) {
           const gapOk = lastHoldCheckAt == null || at - lastHoldCheckAt >= cfg.holdCheckMinGapMs;

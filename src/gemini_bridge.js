@@ -163,6 +163,10 @@ export const ECHO_COUPLING = 0.45;
 export const ACTIVITY_MAX_MS = 6000;
 export const OVERLAP_MIN_MS = 200;
 export const VAD_TRANSCRIPT_WATCHDOG_MS = 4000;
+/** This many caller speech turns in a row with no input transcript log one transcript_gap event. */
+export const TRANSCRIPT_GAP_TURNS = 3;
+/** A caller burst shorter than this is not a turn for the transcript-gap count. */
+export const TRANSCRIPT_GAP_MIN_SPEECH_MS = 400;
 export const GREET_KICK_TEXT =
   'The call is connected. No one has spoken. Greet the other person now in one short line, then wait.';
 /** First-turn backstop: if the model has not spoken this long after the call starts, prompt it once (caller spoke or not). */
@@ -639,6 +643,11 @@ export function createGeminiSession({
   let bargeMarkSeq = 0;
   let activityOpenedAt = null;
   let lastInputTranscriptAt = null;
+  // Caller turns (our VAD) with no input transcript since the last one. TRANSCRIPT_GAP_TURNS in a row
+  // logs one transcript_gap event with the audio path counters, to find why transcription stops.
+  let turnsWithoutTranscript = 0;
+  let transcriptGapLogged = false;
+  let transcriptMark = null;
   let vadResyncedForBurst = false;
   const bargeLeadIn = [];
   let sawAnyTurnActivity = false;
@@ -1497,6 +1506,43 @@ export function createGeminiSession({
     openActivity('watchdog');
   };
 
+  const markTranscriptPath = () => {
+    transcriptMark = {
+      batches: stats.audioBatchesSent,
+      frames: stats.mediaFramesIn,
+      serverContent: stats.serverContentCount,
+      modelAudio: stats.modelAudioFrames,
+    };
+  };
+
+  const noteCallerTurnForTranscriptGap = (at, speechMs) => {
+    if (speechMs < TRANSCRIPT_GAP_MIN_SPEECH_MS) return;
+    if (lastInputTranscriptAt != null && speechStartedAt != null && lastInputTranscriptAt >= speechStartedAt) return;
+    if (!transcriptMark) markTranscriptPath();
+    turnsWithoutTranscript += 1;
+    if (transcriptGapLogged || turnsWithoutTranscript < TRANSCRIPT_GAP_TURNS) return;
+    transcriptGapLogged = true;
+    // Counts only: no audio, no words.
+    const event = {
+      type: 'transcript_gap',
+      callerTurns: turnsWithoutTranscript,
+      sinceTranscriptMs: lastInputTranscriptAt == null ? null : Math.max(0, at - lastInputTranscriptAt),
+      hears: aiHears,
+      speaks: aiSpeaks,
+      geminiReady,
+      activityOpen,
+      framesIn: stats.mediaFramesIn - transcriptMark.frames,
+      batchesSent: stats.audioBatchesSent - transcriptMark.batches,
+      serverContent: stats.serverContentCount - transcriptMark.serverContent,
+      modelAudioFrames: stats.modelAudioFrames - transcriptMark.modelAudio,
+      pendingFrames: pendingPcmFrames.length,
+      phase: live.phase(),
+    };
+    callRecord.events.push({ time: new Date(at).toISOString(), ...event });
+    emitEvent(event);
+    notifyUpdate();
+  };
+
   const onCallerFrame = (pcmBuf) => {
     const at = now();
     if (lineAudible(at)) {
@@ -1534,6 +1580,7 @@ export function createGeminiSession({
       bargeSpeechDur = lastSpeechAt - speechStartedAt;
       speechActive = false;
       if (bargeSpeechDur >= OVERLAP_MIN_MS) logVad('vad_state', { edge: 'speech_end', durMs: bargeSpeechDur });
+      noteCallerTurnForTranscriptGap(at, bargeSpeechDur);
       if (activityOpen) {
         closeActivity('silence');
         live.onServerCallerTurnEnd();
@@ -2181,6 +2228,9 @@ export function createGeminiSession({
           stats.lastInputTranscriptionAt = stats.lastServerContentAt;
           emitCounters({ force: true });
           lastInputTranscriptAt = now();
+          turnsWithoutTranscript = 0;
+          transcriptGapLogged = false;
+          markTranscriptPath();
           const themKind = classifyNonSpeech(sc.inputTranscription.text);
           if (hangupPending && themKind !== 'silence') {
             cancelHangup('user_spoke');

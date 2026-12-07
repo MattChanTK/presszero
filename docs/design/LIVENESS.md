@@ -45,9 +45,9 @@ Function calls block until `toolResponse`. `ack` and `set_phase` are declared `N
 - Any tool call, including `ack`, `send_dtmf`, `set_phase`, `set_speaker_name`, `end_call`
 - A server turn signal: `turnComplete`, `generationComplete`, `interrupted`, `waitingForInput`, or top-level `voiceActivity` (`via: 'turn'`)
 
-That signal clears the Gemini-owes timer, succeeds an in-flight probe, and starts `modelBusyWindowMs`. `model_activity` is logged only when this changes liveness state, not once per audio frame.
+That signal clears the Gemini-owes timer, succeeds an in-flight probe, and starts `modelBusyWindowMs`. One exception (2026-12-07): in phase `human`, a turn signal (`via: 'turn'`) does not clear the Gemini-owes timer. Those signals can arrive with no words at all, and on two real calls the AI went silent while the rep kept talking, because each empty turn cancelled the debt and no reply probe was sent. It still starts the busy window and still answers an in-flight probe. In `ivr` a silent turn is still the model waiting out a menu, so it clears as before. In `hold` it does not cancel a pending phase check. `model_activity` is logged only when this changes liveness state, not once per audio frame.
 
-`interrupted` is model activity, and it also clears Twilio playback. A reply-owed probe still clears without it: forwarded audio, the output transcript, any tool, `turnComplete`, `generationComplete`, `waitingForInput`, or top-level `voiceActivity`. A mid-sentence wake is `modelAudioThisTurn` with no `turnComplete` yet. `interrupted` clears that flag, so a barge-in is not a wake and the model does not repeat the cut-off line.
+`interrupted` is model activity, and it also clears Twilio playback. A reply-owed probe in flight still clears without it: forwarded audio, the output transcript, any tool, `turnComplete`, `generationComplete`, `waitingForInput`, or top-level `voiceActivity`. A mid-sentence wake is `modelAudioThisTurn` with no `turnComplete` yet. `interrupted` clears that flag, so a barge-in is not a wake and the model does not repeat the cut-off line.
 
 ### 4.2 Who owes the next turn
 
@@ -93,7 +93,7 @@ After `theirSilenceMs` (12000) with no caller speech, the bridge sends a hidden 
 
 Entering `human` re-arms timers if the caller is still unanswered. It does not tell the model to greet.
 
-Hold music gaps, song changes, and silence do nothing. The only hold action is a phase check after a finished speech turn (`classifyNonSpeech` is neither music nor silence) plus `holdSpeechGraceMs` (12000) of model silence. At most one per `holdCheckMinGapMs` (60000). The question:
+Hold music gaps, song changes, and silence do nothing. The only hold action is a phase check after a finished speech turn (`classifyNonSpeech` is neither music nor silence) plus `holdSpeechGraceMs` (12000) of model silence. Input transcription can stop mid-call, so a finished burst with no transcript at all also arms it if it is voice length (400 ms to 8 s; hold music runs longer). An app can shorten the grace for a person saying "are you there?". At most one per `holdCheckMinGapMs` (60000). The question:
 
 > System check, not from the caller. Is a live person speaking to you, or is it a recording? Call `set_phase` with `human` or `hold`. Do not speak.
 
@@ -192,7 +192,7 @@ Live calls (fun call, fault injection, another airline hold) still need the owne
 ## 9. Deviations from the original proposal
 
 - Default model is `gemini-3.8-live`, not `gemini-2.5-flash-native-audio-latest`. The spike uses `GEMINI_LIVE_MODEL` or that default. The original spike target was the native-audio preview.
-- Server turn signals count as activity with `via: 'turn'`. An intentional silent `turnComplete` is the model answering, not a freeze. The proposal listed `via` as audio, transcript, or tool.
+- Server turn signals count as activity with `via: 'turn'`. An intentional silent `turnComplete` is the model answering, not a freeze. Changed 2026-12-07 for phase `human`: it keeps the session healthy but no longer clears a reply owed to a person (see 4.1). The proposal listed `via` as audio, transcript, or tool.
 - After a probe timeout the `probeMinGapMs` token gap is cleared. The new session is probed after `probeAfterMs`. Otherwise a deaf fresh session would wait 20s. The gap still limits probes that the model is answering.
 - A check-in nudge with no model activity for `probeAckMs` is a `probe_timeout`. The proposal left that wait unbounded.
 - Mid-sentence wake requires audio already sent to Twilio. A transcript-only partial is resumed as text and does not wake. That matches the proposal's definition of mid-sentence.
