@@ -11,6 +11,10 @@ import {
   isFarewellText,
   BARGE_IN_MAX_GRACE_MS,
   GREET_KICK_MS,
+  GREET_KICK_TEXT,
+  FIRST_TURN_BACKSTOP_MS,
+  FIRST_TURN_KICK_TEXT,
+  REPLY_NOW_TEXT,
   GOAWAY_TIMELEFT_MARGIN_MS,
   GOAWAY_TURN_WAIT_MS,
   goAwayWaitMs,
@@ -2380,6 +2384,113 @@ for (const direction of ['<no speech>', '{pause}']) {
   assert.equal(callRecord.transcript.some((t) => t.speaker === 'ai'), false, `${direction} stays out of the transcript`);
   assert.equal(events.some((e) => e.type === 'transcript' && e.speaker === 'ai'), false, `${direction} never shows on screen, not even as a partial`);
   twilioWs.emit('close');
+}
+
+// First-turn backstop (APP-008): caller speech cancels the greet kick; the backstop caps the wait.
+{
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const quiet = Buffer.alloc(160, 0xff).toString('base64');
+  const makeCall = (opts = {}) => {
+    const st = { t: 0 };
+    const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+    twilioWs.readyState = WebSocket.OPEN;
+    const sockets = [];
+    const callRecord = { callId: 'bs', callSid: 'CA_BS', goal: 'Ask about hours', context: '', callerName: 'Alex', transcript: [], events: [], errors: [] };
+    createGeminiSession({
+      callRecord, apiKey: 'test-key', model: DEFAULT_GEMINI_LIVE_MODEL, voice: 'Charon', speakFirstDelayMs: 60000,
+      now: () => st.t, ...opts,
+      createWebSocket: () => { const ws = new MockWebSocket('wss://gemini.test'); sockets.push(ws); return ws; },
+    }).attachTwilio(twilioWs);
+    twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_BS', callSid: 'CA_BS' } });
+    const ws = sockets[0];
+    ws.open();
+    ws.receive({ setupComplete: {} });
+    const push = (payload, ms) => {
+      const steps = Math.max(1, Math.round(ms / 20));
+      for (let i = 0; i < steps; i++) { st.t += 20; twilioWs.receive({ event: 'media', media: { payload } }); }
+    };
+    const hidden = (text) => ws.sent.filter((m) => m.clientContent?.turns?.[0]?.parts?.[0]?.text === text).length;
+    const anyHidden = () => ws.sent.filter((m) => typeof m.clientContent?.turns?.[0]?.parts?.[0]?.text === 'string').length;
+    const botAudio = () => {
+      const pcm = Buffer.alloc(960);
+      for (let i = 0; i < 480; i++) pcm.writeInt16LE(1000, i * 2);
+      ws.receive({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm.toString('base64') } }] } } });
+    };
+    return { st, twilioWs, ws, callRecord, push, hidden, anyHidden, botAudio, close: () => twilioWs.emit('close') };
+  };
+
+  assert.ok(FIRST_TURN_BACKSTOP_MS + 250 < 3000, 'backstop plus quiet gap fits under 3 s');
+
+  // Caller says hello first, then goes quiet: the model is prompted before 3 s.
+  {
+    const c = makeCall();
+    c.push(loud, 400);
+    let firedAt = null;
+    while (c.st.t < 3000 && firedAt == null) { c.push(quiet, 20); if (c.hidden(FIRST_TURN_KICK_TEXT)) firedAt = c.st.t; }
+    assert.ok(firedAt != null && firedAt < 3000, 'backstop kick sent before 3 s after hello');
+    assert.ok(firedAt >= FIRST_TURN_BACKSTOP_MS, 'backstop waits its delay');
+    const ev = c.callRecord.events.find((e) => e.type === 'first_turn_backstop');
+    assert.ok(ev && typeof ev.waitedMs === 'number' && typeof ev.time === 'string', 'backstop event logged');
+    assert.equal(c.hidden(GREET_KICK_TEXT), 0, 'greet stays cancelled');
+    c.push(quiet, 2000);
+    assert.equal(c.anyHidden(), 1, 'one hidden turn only');
+    c.close();
+  }
+
+  // Caller keeps talking: no backstop while speech is active.
+  {
+    const c = makeCall();
+    c.push(loud, 2600);
+    assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 0, 'no backstop mid-speech');
+    c.push(quiet, 400);
+    assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 1, 'backstop fires once the caller pauses');
+    c.close();
+  }
+
+  // Model already spoke: no backstop.
+  {
+    const c = makeCall();
+    c.push(loud, 400);
+    c.botAudio();
+    c.push(quiet, 2500);
+    assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 0, 'no backstop after bot audio');
+    c.close();
+  }
+
+  // Pure silence: the greet does the job, never the backstop.
+  {
+    const c = makeCall({ speakFirstDelayMs: 0 });
+    c.push(quiet, 3000);
+    assert.equal(c.hidden(GREET_KICK_TEXT), 1, 'greet sent on silence');
+    assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 0, 'no backstop on silence');
+    c.close();
+  }
+
+  // First model reply is a silent set_phase tool call: the reply-now note asks for speech,
+  // so the backstop must not stack a second hidden turn on it.
+  {
+    const c = makeCall();
+    c.push(loud, 400);
+    c.ws.receive({ serverContent: { inputTranscription: { text: 'Hello, front desk speaking' } } });
+    c.push(quiet, 1000);
+    c.ws.receive({ toolCall: { functionCalls: [{ id: 'p1', name: 'set_phase', args: { phase: 'human' } }] } });
+    c.push(quiet, 3000);
+    assert.equal(c.hidden(REPLY_NOW_TEXT), 1, 'the owed reply is asked for once');
+    assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 0, 'no backstop kick after a tool call');
+    assert.equal(c.callRecord.events.some((e) => e.type === 'first_turn_backstop'), false, 'no backstop event after a tool call');
+    assert.ok(c.anyHidden() <= 1, 'at most one hidden turn after a tool call');
+    c.close();
+  }
+
+  // firstTurnBackstopMs: 0 turns it off.
+  {
+    const c = makeCall({ firstTurnBackstopMs: 0 });
+    c.push(loud, 400);
+    c.push(quiet, 3000);
+    assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 0, 'backstop disabled');
+    assert.equal(c.callRecord.events.some((e) => e.type === 'first_turn_backstop'), false, 'no backstop event when disabled');
+    c.close();
+  }
 }
 
 console.log('All Gemini bridge tests passed!');

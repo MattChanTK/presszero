@@ -2,6 +2,14 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-06 First-turn backstop: AI speaks within ~2s of answer
+- Problem (presszero-app APP-008): when the caller spoke first, their sound cancelled the greet kick and nothing capped the wait. First AI audio came 3.3-8.3s after answer (median 5.6s).
+- `gemini_bridge.js`: new first-turn backstop. `FIRST_TURN_BACKSTOP_MS` 1800 after the stream starts, waits `BACKSTOP_QUIET_MS` 250 of caller quiet, then sends `FIRST_TURN_KICK_TEXT` once. Event `first_turn_backstop` (`waitedMs`). Options `firstTurnBackstopMs` (0 = off), `backstopQuietMs`.
+- Blocked while a tool call is pending. A reply-now note after a tool batch marks the backstop as fired, so the model never gets two hidden prompts for one owed reply.
+- `REPLY_NOW_TEXT` exported for tests.
+- Tests: backstop fires once when the caller speaks first; no stacked kick after a tool call with reply-now (fails if the guard is removed).
+- Expected: first AI audio under 3s whether or not the caller speaks first. Not measured on a live call yet; the owner checks on a supervised call.
+
 ## 2026-12-06 Adopter docs: pick your path, safety, CONTRIBUTING, SECURITY
 - README: "Pick your path" table (MCP server, CLI, package), longer Safety & Compliance (AI disclosure, TCPA note, consent, cost limits, caller ID), repo layout note that `kit/`, `AGENTS.md`, `.claude/`, `.gemini/` are maintainer tooling.
 - New `CONTRIBUTING.md` (setup, free tests, PR rules, layout) and `SECURITY.md` (private reporting, scope, safe running).

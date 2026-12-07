@@ -165,6 +165,12 @@ export const OVERLAP_MIN_MS = 200;
 export const VAD_TRANSCRIPT_WATCHDOG_MS = 4000;
 export const GREET_KICK_TEXT =
   'The call is connected. No one has spoken. Greet the other person now in one short line, then wait.';
+/** First-turn backstop: if the model has not spoken this long after the call starts, prompt it once (caller spoke or not). */
+export const FIRST_TURN_BACKSTOP_MS = 1800;
+/** The backstop waits for this much caller quiet so it does not talk over them. */
+export const BACKSTOP_QUIET_MS = 250;
+export const FIRST_TURN_KICK_TEXT =
+  'The call is connected. If they said something, reply to it briefly; otherwise greet them in one short line. Then wait.';
 export const SORRY_GO_AHEAD_TEXT =
   'You were interrupted by a short noise and the caller stopped. Say a brief "sorry, go ahead" and wait. Do not restart. Do not continue yet.';
 
@@ -427,6 +433,8 @@ export function createGeminiSession({
   thinkingBudget = Number(process.env.GEMINI_THINKING_BUDGET ?? -1),
   thinkingLevel = process.env.GEMINI_THINKING_LEVEL || '',
   speakFirstDelayMs = GREET_KICK_MS,
+  firstTurnBackstopMs = FIRST_TURN_BACKSTOP_MS,
+  backstopQuietMs = BACKSTOP_QUIET_MS,
   now = () => Date.now(),
   speechRmsThreshold = LIVENESS_DEFAULTS.speechRmsThreshold,
   probeAfterMs,
@@ -612,6 +620,8 @@ export function createGeminiSession({
   const toolPendingNow = () => toolCallInFlight || deferredById.size > 0;
   let speakFirstTimer = null;
   let speakFirstTriggered = false;
+  let backstopTimer = null;
+  let backstopFired = false;
   let greetArmedAt = null;
   let greetCancelled = false;
   let speechActive = false;
@@ -1172,6 +1182,39 @@ export function createGeminiSession({
     cancelSpeakFirst();
     sendHiddenTurn(GREET_KICK_TEXT);
   };
+  const cancelBackstop = () => {
+    if (backstopTimer) { clearTimeout(backstopTimer); backstopTimer = null; }
+  };
+  // First-turn backstop. Caller sound cancels the greet kick, and then nothing caps the wait for the
+  // model's first line. Once caller sound (or a transcript) has cancelled the greet, prompt the model
+  // once at firstTurnBackstopMs after start, after a short quiet gap, if it has not spoken yet.
+  const backstopBlocked = () =>
+    firstTurnBackstopMs <= 0 || backstopFired || speakFirstTriggered || closed || !geminiReady || !streamSid ||
+    toolPendingNow() ||
+    greetArmedAt == null || lastBotAudioAtMs != null || aiTurnInProgress ||
+    !(greetCancelled || callRecord.transcript.length > 0);
+  const maybeFireBackstop = () => {
+    if (backstopBlocked()) return;
+    const t = now();
+    const waited = t - greetArmedAt;
+    if (waited < firstTurnBackstopMs) { maybeArmBackstop(firstTurnBackstopMs - waited); return; }
+    if (speechActive && lastSpeechAt != null && t - lastSpeechAt < backstopQuietMs) {
+      maybeArmBackstop(Math.max(50, backstopQuietMs - (t - lastSpeechAt)));
+      return;
+    }
+    if (!aiHears || !aiSpeaks) return;
+    backstopFired = true;
+    speakFirstTriggered = true;
+    cancelSpeakFirst();
+    cancelBackstop();
+    callRecord.events.push({ time: new Date(t).toISOString(), type: 'first_turn_backstop', waitedMs: waited });
+    sendHiddenTurn(FIRST_TURN_KICK_TEXT);
+  };
+  const maybeArmBackstop = (ms) => {
+    if (backstopTimer || firstTurnBackstopMs <= 0 || backstopFired || closed) return;
+    const delay = ms ?? (greetArmedAt == null ? firstTurnBackstopMs : Math.max(0, firstTurnBackstopMs - (now() - greetArmedAt)));
+    backstopTimer = armTimer(() => { backstopTimer = null; maybeFireBackstop(); }, delay);
+  };
 
   const armTimer = (fn, ms) => {
     const timer = setTimeout(fn, ms);
@@ -1496,6 +1539,7 @@ export function createGeminiSession({
       closeActivity('max');
     }
     maybeFireGreet();
+    maybeFireBackstop();
   };
 
   const onPlaybackMark = (name) => {
@@ -1730,6 +1774,7 @@ export function createGeminiSession({
     closed = true;
     cancelDeferred('session_closed');
     cancelSpeakFirst();
+    cancelBackstop();
     clearHangupWait();
     clearConnectTimer();
     if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -2082,6 +2127,7 @@ export function createGeminiSession({
           sendHiddenTurn(MID_SENTENCE_WAKE_TEXT);
         } else {
           maybeScheduleSpeakFirst();
+          maybeArmBackstop();
         }
         return;
       }
@@ -2362,6 +2408,9 @@ export function createGeminiSession({
           const endingCall = hangupPending || hangupAwaitingGoodbye || hangupCloseAudioAfterTurn;
           if (replyNowAfterTools && !endingCall) {
             callRecord.events.push({ time: new Date().toISOString(), type: 'reply_now_note' });
+            // Reply-now already asks for the first reply: never stack a backstop kick on it.
+            backstopFired = true;
+            cancelBackstop();
             sendHiddenTurn(REPLY_NOW_TEXT);
           }
         } finally {
@@ -2519,6 +2568,7 @@ export function createGeminiSession({
     greetArmedAt = now();
     live.noteConnect();
     maybeScheduleSpeakFirst();
+    maybeArmBackstop();
   };
 
   const stop = () => {
