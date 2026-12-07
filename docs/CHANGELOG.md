@@ -2,6 +2,15 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-07 First-turn backstop: AI speaks within ~2s of answer
+- Problem (presszero-app APP-008): when the caller spoke first, their sound cancelled the greet kick and nothing capped the wait. First AI audio came 3.3-8.3s after answer (median 5.6s).
+- `gemini_bridge.js`: new first-turn backstop. `FIRST_TURN_BACKSTOP_MS` 1800 after the stream starts, waits `BACKSTOP_QUIET_MS` 700 of line quiet (longer than a pause inside an IVR prompt), then sends `FIRST_TURN_KICK_TEXT` once. It fires in any phase, and most calls start in an IVR, so the kick lets the model stay silent: live person -> one short line; recording, menu or hold -> say nothing. Event `first_turn_backstop` (`waitedMs`). Options `firstTurnBackstopMs` (0 = off), `backstopQuietMs`.
+- Blocked while a tool call is pending. A reply-now note after a tool batch marks the backstop as fired, so the model never gets two hidden prompts for one owed reply.
+- `REPLY_NOW_TEXT` exported for tests.
+- Tests: backstop fires once when the caller speaks first; no kick inside an IVR prompt with 300 ms pauses; a silent answer to the kick trips no probe or reconnect; no stacked kick after a tool call with reply-now (fails if the guard is removed).
+- Expected: first AI audio under 3s whether or not the caller speaks first. Not measured on a live call yet; the owner checks on a supervised call.
+
+
 ## 2026-12-07 Tool waits: no check-in on the answer, optional waiting line
 - Bug (real presszero-app call): the AI said its stall line, the app asked the member (deferred `request_user_input`, ~10 s), and the 12 s they-owe clock kept running from the stall line. The moment the reply cleared `toolPending`, the check-in fired: once right after the answer ("Are you still there?"), once 0.75 s into it, cutting the answer off ("The date of birth…" then "Did I lose you?"; the value was never said).
 - `liveness.setRuntime`: a tool pending 1 s or more, once cleared, restarts the they-owe and Gemini-owes clocks and resets `stillThereTries`. The next spoken turn (the answer) and turns spoken while a tool is pending (stall, waiting lines) arm the quiet count from zero, never as a check-in retry, so they never add up to `end_politely`.
