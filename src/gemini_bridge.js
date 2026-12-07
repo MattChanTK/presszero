@@ -167,10 +167,11 @@ export const GREET_KICK_TEXT =
   'The call is connected. No one has spoken. Greet the other person now in one short line, then wait.';
 /** First-turn backstop: if the model has not spoken this long after the call starts, prompt it once (caller spoke or not). */
 export const FIRST_TURN_BACKSTOP_MS = 1800;
-/** The backstop waits for this much caller quiet so it does not talk over them. */
-export const BACKSTOP_QUIET_MS = 250;
+/** The backstop waits for this much line quiet, longer than a pause inside an IVR prompt, so it does not talk over a menu. */
+export const BACKSTOP_QUIET_MS = 700;
+/** Fires in any phase (most calls start in an IVR), so the model may stay silent. */
 export const FIRST_TURN_KICK_TEXT =
-  'The call is connected. If they said something, reply to it briefly; otherwise greet them in one short line. Then wait.';
+  'System note, not from the other party. You have not spoken yet. If a live person spoke to you, reply now in one short line. If it was a recording, a menu or hold music, say nothing and wait.';
 export const SORRY_GO_AHEAD_TEXT =
   'You were interrupted by a short noise and the caller stopped. Say a brief "sorry, go ahead" and wait. Do not restart. Do not continue yet.';
 
@@ -627,6 +628,8 @@ export function createGeminiSession({
   let speechActive = false;
   let speechStartedAt = null;
   let lastSpeechAt = null;
+  // Last loud caller frame, kept past speech end: the backstop's quiet clock.
+  let lastLoudAt = null;
   let activityOpen = false;
   let bargeDetectedAt = null;
   let bargeCleared = false;
@@ -1198,8 +1201,8 @@ export function createGeminiSession({
     const t = now();
     const waited = t - greetArmedAt;
     if (waited < firstTurnBackstopMs) { maybeArmBackstop(firstTurnBackstopMs - waited); return; }
-    if (speechActive && lastSpeechAt != null && t - lastSpeechAt < backstopQuietMs) {
-      maybeArmBackstop(Math.max(50, backstopQuietMs - (t - lastSpeechAt)));
+    if (lastLoudAt != null && t - lastLoudAt < backstopQuietMs) {
+      maybeArmBackstop(Math.max(50, backstopQuietMs - (t - lastLoudAt)));
       return;
     }
     if (!aiHears || !aiSpeaks) return;
@@ -1506,6 +1509,7 @@ export function createGeminiSession({
         vadResyncedForBurst = false;
       }
       lastSpeechAt = at;
+      lastLoudAt = at;
       if (!activityOpen && bargeLeadIn.length < 200) bargeLeadIn.push(pcmBuf);
       if (activityOpen) {
         live.onCallerEnergy(rms);

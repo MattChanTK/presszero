@@ -13,6 +13,7 @@ import {
   GREET_KICK_MS,
   GREET_KICK_TEXT,
   FIRST_TURN_BACKSTOP_MS,
+  BACKSTOP_QUIET_MS,
   FIRST_TURN_KICK_TEXT,
   REPLY_NOW_TEXT,
   GOAWAY_TIMELEFT_MARGIN_MS,
@@ -2416,10 +2417,11 @@ for (const direction of ['<no speech>', '{pause}']) {
       for (let i = 0; i < 480; i++) pcm.writeInt16LE(1000, i * 2);
       ws.receive({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcm.toString('base64') } }] } } });
     };
-    return { st, twilioWs, ws, callRecord, push, hidden, anyHidden, botAudio, close: () => twilioWs.emit('close') };
+    return { st, twilioWs, ws, sockets, callRecord, push, hidden, anyHidden, botAudio, close: () => twilioWs.emit('close') };
   };
 
-  assert.ok(FIRST_TURN_BACKSTOP_MS + 250 < 3000, 'backstop plus quiet gap fits under 3 s');
+  assert.ok(FIRST_TURN_BACKSTOP_MS + BACKSTOP_QUIET_MS < 3000, 'backstop plus quiet gap fits under 3 s');
+  assert.ok(BACKSTOP_QUIET_MS >= 600, 'quiet gap longer than a pause inside an IVR prompt');
 
   // Caller says hello first, then goes quiet: the model is prompted before 3 s.
   {
@@ -2442,8 +2444,32 @@ for (const direction of ['<no speech>', '{pause}']) {
     const c = makeCall();
     c.push(loud, 2600);
     assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 0, 'no backstop mid-speech');
-    c.push(quiet, 400);
+    c.push(quiet, BACKSTOP_QUIET_MS - 100);
+    assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 0, 'no backstop in a short pause');
+    c.push(quiet, 300);
     assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 1, 'backstop fires once the caller pauses');
+    c.close();
+  }
+
+  // IVR prompt: speech with 300 ms pauses between phrases never gets a kick.
+  {
+    const c = makeCall();
+    for (let i = 0; i < 12; i++) { c.push(loud, 700); c.push(quiet, 300); }
+    assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 0, 'no backstop inside an IVR prompt');
+    assert.equal(c.callRecord.events.some((e) => e.type === 'first_turn_backstop'), false, 'no backstop event inside an IVR prompt');
+    c.close();
+  }
+
+  // The kick lets the model stay silent (recording or menu): a silent answer trips no probe or reconnect.
+  {
+    const c = makeCall();
+    c.push(loud, 400);
+    c.push(quiet, 2600);
+    assert.equal(c.hidden(FIRST_TURN_KICK_TEXT), 1, 'kick sent');
+    c.ws.receive({ serverContent: { turnComplete: true } });
+    c.push(quiet, 15000);
+    assert.equal(c.anyHidden(), 1, 'no probe or other note after a silent answer');
+    assert.equal(c.sockets.length, 1, 'no fresh session after a silent answer');
     c.close();
   }
 
