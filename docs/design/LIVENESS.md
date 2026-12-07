@@ -165,7 +165,7 @@ Stats: `probesSent`, `probesAnswered`, `probeTimeouts`, `probeAnswerLatency` (p5
 
 Knobs on `createGeminiSession`, defaults in `LIVENESS_DEFAULTS`: `probeAfterMs` 5000, `probeAckMs` 3000, `probeMinGapMs` 20000, `callerEndQuietMs` 800, `modelBusyWindowMs` 2000, `theirSilenceMs` 12000, `stillThereMaxTries` 2, `holdSpeechGraceMs` 12000, `holdCheckMinGapMs` 60000, `pendingAudioMaxMs` 60000, `maxFailuresInWindow` 4, `failureWindowMs` 60000, `backoffMs` `[0, 500, 1000, 2000, 4000]`, `connectTimeoutMs` 8000, `speechRmsThreshold` 350, `initialPhase` `ivr`, `callerTurnOpenMs` 30000, `phaseAskExchanges` 2, `toolWaitNoteMs` 0 (off), `toolWaitNoteMaxTries` 2.
 
-Tool waits: nudges stay off while a tool is pending. A tool pending 1 s or more restarts the they-owe and Gemini-owes clocks when it clears, and the next spoken turn (the result) arms the quiet count from zero. Check-ins also wait for the model to be idle, so a note never cuts off its answer. With `toolWaitNoteMs` set, a quiet wait gets `TOOL_WAIT_NOTE_TEXT` (a short waiting line, not a check-in).
+Tool waits: nudges stay off while a tool is pending. A tool pending 1 s or more restarts the they-owe and Gemini-owes clocks when it clears, and the next spoken turn (the result) arms the quiet count from zero. Check-ins also wait for the model to be idle, so a note never cuts off its answer. With `toolWaitNoteMs` set, a quiet wait in phase human gets `TOOL_WAIT_NOTE_TEXT` (a short waiting line, not a check-in).
 
 `faultInjection: { dropGeminiOutputAfterMs }` ignores Gemini output on the first socket after that delay. Off by default. Not settable from the MCP server. For a live test the owner runs by hand.
 

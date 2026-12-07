@@ -800,6 +800,15 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   w.live.setRuntime({ toolPending: true });
   step = w.jump(8000);
   assert.equal(step.actions[0]?.kind, 'tool_wait');
+  // A menu (ivr) or hold never gets a waiting line: a voice menu would take it as an answer.
+  for (const phase of ['ivr', 'hold']) {
+    const menu = harness({ toolWaitNoteMs: 8000 });
+    if (phase !== 'ivr') menu.live.requestPhase(phase, 'model');
+    menu.live.setRuntime({ toolPending: true });
+    let menuActs = [];
+    for (let i = 0; i < 20; i++) menuActs = menuActs.concat(menu.jump(1000).actions);
+    assert.equal(menuActs.some((a) => a.kind === 'tool_wait'), false, `${phase}: no waiting line`);
+  }
   // Paused (app holds the floor): no waiting line.
   const p = harness({ toolWaitNoteMs: 8000 });
   p.live.setRuntime({ toolPending: true });

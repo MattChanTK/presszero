@@ -26,7 +26,7 @@ export const LIVENESS_DEFAULTS = {
   initialPhase: 'ivr',
   // A caller burst this long never goes quiet, so Gemini-owes never starts.
   callerTurnOpenMs: 30000,
-  // While a tool is pending (e.g. the app is asking its user), the other side has been quiet this
+  // Phase human only. While a tool is pending (e.g. the app is asking its user), the other side has been quiet this
   // long: send TOOL_WAIT_NOTE so the model says one short "still getting that" line. 0 turns it off.
   toolWaitNoteMs: 0,
   // Waiting lines per pending tool, at most.
@@ -726,7 +726,8 @@ export function createLiveness(opts = {}) {
         Number(cfg.toolWaitNoteMs) > 0 &&
         toolPendingSince != null &&
         toolWaitNotesSent < cfg.toolWaitNoteMaxTries &&
-        phase !== 'hold' &&
+        // Only to a person: a menu would take "still getting that" as an answer.
+        phase === 'human' &&
         canNudgeExceptTool() &&
         status !== 'probing' &&
         status !== 'check_in' &&
