@@ -2,6 +2,13 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-07 Tool waits: no check-in on the answer, optional waiting line
+- Bug (real presszero-app call): the AI said its stall line, the app asked the member (deferred `request_user_input`, ~10 s), and the 12 s they-owe clock kept running from the stall line. The moment the reply cleared `toolPending`, the check-in fired: once right after the answer ("Are you still there?"), once 0.75 s into it, cutting the answer off ("The date of birth…" then "Did I lose you?"; the value was never said).
+- `liveness.setRuntime`: a tool pending 1 s or more, once cleared, restarts the they-owe and Gemini-owes clocks and resets `stillThereTries`. The next spoken turn (the answer) and turns spoken while a tool is pending (stall, waiting lines) arm the quiet count from zero, never as a check-in retry, so they never add up to `end_politely`.
+- Check-ins now wait until the model is idle (`modelBusyWindowMs`) and the caller is not mid-burst: a hidden note never cuts off the model's turn.
+- New `toolWaitNoteMs` (default 0 = off, bridge option): in phase human only, while a tool is pending and the other side has been quiet that long, liveness sends `TOOL_WAIT_NOTE_TEXT` (kind `tool_wait`, event `note_sent`): one short "still getting that" line in the model's words, not a check-in. At most `toolWaitNoteMaxTries` (2) per pending tool; caller speech restarts the count; none while paused.
+- Tests: `test_liveness.js` replays the call's timing (fails on the old code: "no check-in right after the result arrives"), plus idle guard, waiting lines, no `end_politely` from tool turns, quick tools unchanged.
+
 ## 2026-12-07 Engine sets hold on hold music (APP-006, presszero-app)
 - `flushTurn`: a hold-music turn now calls `requestPhase('hold', 'engine')`, updates `callRecord.phase` and emits a `state` event. Before, the app had to call `setPhase('hold')` from the transcript.
 - Leaving hold is unchanged: the model calls `set_phase('human')` when a person speaks. Speech never sets hold.

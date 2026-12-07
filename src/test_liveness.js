@@ -11,6 +11,7 @@ import {
   UNHEARD_TURN_TEXT,
   PROBE_PHASE_TEXT,
   PROBE_REPLY_TEXT,
+  TOOL_WAIT_NOTE_TEXT,
 } from './liveness.js';
 
 function harness(overrides = {}) {
@@ -686,6 +687,133 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   assert.equal(openActs.some((a) => a.type === 'probe_timeout'), false, 'no probe timeout while paused');
   open.live.setPaused(false);
   assert.equal(open.jump(3500).actions.some((a) => a.type === 'probe_timeout'), false, 'nor right after resume');
+}
+
+// Tool waits (real call 2026-12-07): the AI says a stall line, then waits ~10 s on a deferred
+// tool (the app asks its user). The check-in must not fire the moment the result arrives (it cut
+// the model off mid-answer), and the wait must not count as the other side's silence.
+{
+  const spoken = (h) => {
+    h.live.onModelActivity({ via: 'audio' });
+    h.live.onTurnComplete({ spoken: true });
+  };
+  const all = (h, ms, step = 250) => {
+    let acts = [];
+    for (let i = 0; i < ms / step; i++) acts = acts.concat(h.jump(step).actions);
+    return acts;
+  };
+
+  // Replay of the call's timing: tool at 0, stall at +2.25 s, result at +10.4 s, answer at +14.3 s.
+  const h = harness();
+  h.live.requestPhase('human', 'model');
+  h.live.setRuntime({ toolPending: true });
+  h.jump(2250);
+  spoken(h); // "One moment, pulling that up."
+  let acts = all(h, 8250);
+  assert.equal(acts.some((a) => a.type === 'check_in'), false, 'no check-in while the tool is pending');
+  h.live.setRuntime({ toolPending: false });
+  acts = all(h, 3750);
+  assert.equal(acts.some((a) => a.type === 'check_in'), false, 'no check-in right after the result arrives');
+  spoken(h); // the answer
+  acts = all(h, 11750);
+  assert.equal(acts.some((a) => a.type === 'check_in'), false, 'the quiet time counts from the answer');
+  acts = all(h, 500);
+  assert.equal(acts.filter((a) => a.type === 'check_in').length, 1, 'a full quiet time after the answer checks in');
+  assert.equal(acts.find((a) => a.type === 'check_in').try, 1, 'stall + answer are not counted as check-ins');
+
+  // Stall, two waiting lines and the answer never add up to end_politely.
+  const many = harness({ toolWaitNoteMs: 8000 });
+  many.live.requestPhase('human', 'model');
+  many.live.setRuntime({ toolPending: true });
+  many.jump(1000);
+  spoken(many);
+  for (let i = 0; i < 2; i++) {
+    const notes = all(many, 10000).filter((a) => a.kind === 'tool_wait');
+    assert.equal(notes.length, 1);
+    spoken(many);
+  }
+  many.live.setRuntime({ toolPending: false });
+  many.jump(1500);
+  spoken(many);
+  acts = all(many, 12500);
+  assert.equal(acts.some((a) => a.type === 'end_politely'), false, 'tool turns are not check-ins');
+  assert.equal(acts.find((a) => a.type === 'check_in')?.try, 1);
+
+  // A quick tool (ack, set_phase) does not restart the quiet time.
+  const quick = harness();
+  quick.live.requestPhase('human', 'model');
+  spoken(quick);
+  quick.jump(11000);
+  quick.live.setRuntime({ toolPending: true });
+  quick.live.setRuntime({ toolPending: false });
+  assert.equal(all(quick, 1500).filter((a) => a.type === 'check_in').length, 1, 'quick tool: check-in on time');
+}
+
+// A check-in never goes out while the model is still speaking.
+{
+  const busy = harness();
+  busy.live.requestPhase('human', 'model');
+  busy.live.onTurnComplete({ spoken: true });
+  busy.jump(11000);
+  busy.live.onModelActivity({ via: 'audio' });
+  let step = busy.jump(1500);
+  assert.equal(step.actions.some((a) => a.type === 'check_in'), false, 'model busy: no check-in');
+  step = busy.jump(600);
+  assert.equal(step.actions[0]?.type, 'check_in', 'model idle again: check-in');
+}
+
+// Waiting line while a tool is pending: after toolWaitNoteMs of quiet, at most toolWaitNoteMaxTries.
+{
+  const off = harness();
+  off.live.requestPhase('human', 'model');
+  off.live.setRuntime({ toolPending: true });
+  let acts = [];
+  for (let i = 0; i < 40; i++) acts = acts.concat(off.jump(1000).actions);
+  assert.equal(acts.length, 0, 'off by default: no note while a tool is pending');
+
+  const w = harness({ toolWaitNoteMs: 8000 });
+  w.live.requestPhase('human', 'model');
+  w.live.setRuntime({ toolPending: true });
+  w.jump(1000);
+  w.live.onModelActivity({ via: 'audio' }); // the stall line
+  w.live.onTurnComplete({ spoken: true });
+  let step = w.jump(7999);
+  assert.equal(step.actions.length, 0);
+  step = w.jump(1);
+  assert.equal(step.actions.length, 1);
+  assert.equal(step.actions[0].type, 'probe');
+  assert.equal(step.actions[0].kind, 'tool_wait');
+  assert.equal(step.actions[0].text, TOOL_WAIT_NOTE_TEXT);
+  assert.ok(step.events.some((e) => e.type === 'note_sent' && e.kind === 'tool_wait' && e.try === 1));
+  // The other side talks: the quiet count starts over after them.
+  w.jump(2000);
+  finishCaller(w.live, w.jump);
+  step = w.jump(6000);
+  assert.equal(step.actions.length, 0, 'caller spoke: quiet count restarted');
+  step = w.jump(2000);
+  assert.equal(step.actions[0]?.kind, 'tool_wait');
+  acts = [];
+  for (let i = 0; i < 30; i++) acts = acts.concat(w.jump(1000).actions);
+  assert.equal(acts.length, 0, 'at most two waiting lines per pending tool');
+  // A new pending tool gets its own lines.
+  w.live.setRuntime({ toolPending: false });
+  w.live.setRuntime({ toolPending: true });
+  step = w.jump(8000);
+  assert.equal(step.actions[0]?.kind, 'tool_wait');
+  // A menu (ivr) or hold never gets a waiting line: a voice menu would take it as an answer.
+  for (const phase of ['ivr', 'hold']) {
+    const menu = harness({ toolWaitNoteMs: 8000 });
+    if (phase !== 'ivr') menu.live.requestPhase(phase, 'model');
+    menu.live.setRuntime({ toolPending: true });
+    let menuActs = [];
+    for (let i = 0; i < 20; i++) menuActs = menuActs.concat(menu.jump(1000).actions);
+    assert.equal(menuActs.some((a) => a.kind === 'tool_wait'), false, `${phase}: no waiting line`);
+  }
+  // Paused (app holds the floor): no waiting line.
+  const p = harness({ toolWaitNoteMs: 8000 });
+  p.live.setRuntime({ toolPending: true });
+  p.live.setPaused(true);
+  assert.equal(p.jump(20000).actions.length, 0, 'paused: no waiting line');
 }
 
 console.log('All liveness tests passed!');

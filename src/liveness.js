@@ -26,6 +26,11 @@ export const LIVENESS_DEFAULTS = {
   initialPhase: 'ivr',
   // A caller burst this long never goes quiet, so Gemini-owes never starts.
   callerTurnOpenMs: 30000,
+  // Phase human only. While a tool is pending (e.g. the app is asking its user), the other side has been quiet this
+  // long: send TOOL_WAIT_NOTE so the model says one short "still getting that" line. 0 turns it off.
+  toolWaitNoteMs: 0,
+  // Waiting lines per pending tool, at most.
+  toolWaitNoteMaxTries: 2,
   // false: never check in on a quiet line and never ask the model to end the call.
   silenceCheckIns: true,
   // Phases where quiet-line check-ins run. Hold never checks in. An app can limit this to ['human'].
@@ -53,6 +58,12 @@ export function checkInNote(silenceMs = LIVENESS_DEFAULTS.theirSilenceMs) {
 
 export const CHECK_IN_TEXT = checkInNote();
 
+/** Hidden note while a tool is pending: keep the other person on the line, no check-in. */
+export const TOOL_WAIT_NOTE_TEXT =
+  'Hidden note, not words to read aloud. You are still waiting for the result you asked for, and the other person is waiting on you. ' +
+  'Say one short line in your own words so they know you are still there and working on it, for example "still getting that, thanks for waiting". ' +
+  'Do not ask if they are still there. Do not repeat a line you already said. Then wait silently for the result.';
+
 export const END_POLITELY_TEXT =
   'The other party is still silent after you checked in. Say a brief polite goodbye and call `end_call`.';
 
@@ -60,6 +71,9 @@ export const MID_SENTENCE_WAKE_TEXT =
   'You were cut off mid-sentence. The other party already heard the start. Finish that thought in one short line. Do not apologize. Do not re-introduce yourself. Do not call end_call because of the cut-off.';
 
 const PHASES = new Set(['ivr', 'hold', 'human']);
+
+/** A tool pending at least this long was a real wait (the app asked its user): clocks restart after it. */
+const TOOL_WAIT_RESET_MIN_MS = 1000;
 
 function percentile(values, p) {
   if (!values.length) return null;
@@ -170,6 +184,13 @@ export function createLiveness(opts = {}) {
   let heldTheyOweSince = null;
   let stillThereTries = 0;
   let checkInSentAt = null;
+  // A tool is pending since (runtime.toolPending); waiting lines sent for it; a spoken turn after
+  // the tool cleared starts the they-owe count from zero (it is the result, not a check-in).
+  let toolPendingSince = null;
+  let toolWaitNotesSent = 0;
+  let lastToolWaitNoteAt = null;
+  let freshAfterTool = false;
+  let lastCallerLoudAt = null;
   let failures = [];
   let consecutiveFailures = 0;
   const phaseAsk = Number(cfg.phaseAskExchanges) > 0 ? createPhaseAskTracker({ exchanges: Number(cfg.phaseAskExchanges) }) : null;
@@ -218,6 +239,14 @@ export function createLiveness(opts = {}) {
 
   const idle = () =>
     lastModelActivityAt == null || now() - lastModelActivityAt >= cfg.modelBusyWindowMs;
+
+  const canNudgeExceptTool = () =>
+    runtime.geminiReady &&
+    !runtime.hangupPending &&
+    !runtime.reconnecting &&
+    status !== 'recovering' &&
+    status !== 'failed' &&
+    status !== 'ending';
 
   const canNudge = () =>
     runtime.geminiReady &&
@@ -385,7 +414,30 @@ export function createLiveness(opts = {}) {
 
     setRuntime(flags) {
       if (!flags) return;
-      if (flags.toolPending != null) runtime.toolPending = Boolean(flags.toolPending);
+      if (flags.toolPending != null) {
+        const was = runtime.toolPending;
+        runtime.toolPending = Boolean(flags.toolPending);
+        if (!was && runtime.toolPending) {
+          toolPendingSince = now();
+          toolWaitNotesSent = 0;
+          lastToolWaitNoteAt = null;
+        } else if (was && !runtime.toolPending) {
+          // The result is in. The time spent waiting on it was nobody's silence: restart the
+          // clocks so no check-in or probe fires the moment the tool clears (and cuts off the
+          // model's answer).
+          // A quick tool (ack, set_phase) answered in the same batch changes nothing.
+          const at = now();
+          const waitedMs = toolPendingSince == null ? 0 : at - toolPendingSince;
+          toolPendingSince = null;
+          if (waitedMs >= TOOL_WAIT_RESET_MIN_MS) {
+            freshAfterTool = true;
+            if (theyOweSince != null) theyOweSince = at;
+            if (heldTheyOweSince != null) heldTheyOweSince = at;
+            if (geminiOwesSince != null) geminiOwesSince = at;
+            stillThereTries = 0;
+          }
+        }
+      }
       if (flags.hangupPending != null) runtime.hangupPending = Boolean(flags.hangupPending);
       if (flags.reconnecting != null) runtime.reconnecting = Boolean(flags.reconnecting);
       if (flags.geminiReady != null) runtime.geminiReady = Boolean(flags.geminiReady);
@@ -432,6 +484,7 @@ export function createLiveness(opts = {}) {
       const started = !speechBurst;
       speechBurst = true;
       lastLoudAt = at;
+      lastCallerLoudAt = at;
       if (!started) return;
       burstStartedAt = at;
       burstCounted = false;
@@ -452,6 +505,7 @@ export function createLiveness(opts = {}) {
       heardTranscriptSpeech = true;
       speechBurst = true;
       lastLoudAt = at;
+      lastCallerLoudAt = at;
       if (!started) return;
       burstStartedAt = burstStartedAt ?? at;
       if (status === 'recovering' || status === 'failed') return;
@@ -501,7 +555,11 @@ export function createLiveness(opts = {}) {
         connectCheckIn = false;
       }
       if (!(spoken && phase !== 'hold')) return;
-      if (armedTheyOwe || status === 'check_in') {
+      // A stall or waiting line while a tool is pending, or the result spoken right after it, is
+      // not a check-in: the quiet count starts again from this turn.
+      const toolTurn = runtime.toolPending || freshAfterTool;
+      freshAfterTool = false;
+      if (!toolTurn && (armedTheyOwe || status === 'check_in')) {
         stillThereTries += 1;
         armedTheyOwe = true;
         theyOweSince = now();
@@ -662,7 +720,40 @@ export function createLiveness(opts = {}) {
         }
       }
 
-      if (cfg.silenceCheckIns && checkInPhaseAllowed() && status === 'they_owe' && canNudge() && theyOweSince != null) {
+      // While a tool is pending: one short waiting line after toolWaitNoteMs of quiet (not a check-in).
+      if (
+        runtime.toolPending &&
+        Number(cfg.toolWaitNoteMs) > 0 &&
+        toolPendingSince != null &&
+        toolWaitNotesSent < cfg.toolWaitNoteMaxTries &&
+        // Only to a person: a menu would take "still getting that" as an answer.
+        phase === 'human' &&
+        canNudgeExceptTool() &&
+        status !== 'probing' &&
+        status !== 'check_in' &&
+        !speechBurst &&
+        !heardTranscriptSpeech &&
+        idle()
+      ) {
+        const quietFrom = Math.max(toolPendingSince, lastModelActivityAt ?? 0, lastToolWaitNoteAt ?? 0, lastCallerLoudAt ?? 0);
+        if (at - quietFrom >= cfg.toolWaitNoteMs) {
+          toolWaitNotesSent += 1;
+          lastToolWaitNoteAt = at;
+          pushEvent({ type: 'note_sent', kind: 'tool_wait', try: toolWaitNotesSent, phase });
+          pushAction({ type: 'probe', kind: 'tool_wait', text: TOOL_WAIT_NOTE_TEXT, phase });
+        }
+      }
+
+      if (
+        cfg.silenceCheckIns &&
+        checkInPhaseAllowed() &&
+        status === 'they_owe' &&
+        canNudge() &&
+        theyOweSince != null &&
+        // Never on top of the model's own turn: a hidden note cuts it off mid-sentence.
+        idle() &&
+        !speechBurst
+      ) {
         if (at - theyOweSince >= cfg.theirSilenceMs) {
           if (stillThereTries >= cfg.stillThereMaxTries) {
             status = 'ending';
