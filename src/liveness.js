@@ -275,12 +275,9 @@ export function createLiveness(opts = {}) {
 
   function onCallerStarted() {
     connectCheckIn = false;
-    if (status === 'probing') probing = null;
-    if (status === 'gemini_owes' || status === 'probing') {
-      geminiOwesSince = null;
-      callerUnanswered = false;
-      status = 'healthy';
-    }
+    // More caller speech does not pay a reply the model still owes (call 2026-12-07 10:31Z: a rep
+    // saying "hello?" every 1-3 s restarted the clock forever, so no probe ever went out). The debt
+    // keeps its start time; the probe waits for the caller to pause. A probe in flight stays.
     if (armedTheyOwe || status === 'they_owe' || status === 'check_in' || status === 'ending') {
       clearTheyOwe();
     }
@@ -306,6 +303,15 @@ export function createLiveness(opts = {}) {
     stillThereTries = 0;
     geminiOwesSince = at;
     status = 'gemini_owes';
+  }
+
+  /**
+   * The model has been handed the turn (a long tool's result, an app note such as hand back):
+   * to a person it owes a spoken line, so silence gets the reply probe. ivr and hold: nothing.
+   */
+  function expectModelTurn(at) {
+    if (phase !== 'human') return;
+    beginGeminiOwes(at);
   }
 
   function finishCallerTurn() {
@@ -449,6 +455,8 @@ export function createLiveness(opts = {}) {
             if (heldTheyOweSince != null) heldTheyOweSince = at;
             if (geminiOwesSince != null) geminiOwesSince = at;
             stillThereTries = 0;
+            // The result of a long wait (the member's answer) is the model's turn to speak.
+            expectModelTurn(at);
           }
         }
       }
@@ -539,6 +547,12 @@ export function createLiveness(opts = {}) {
       stillThereTries = 0;
       theyOweSince = heldTheyOweSince;
       if (status === 'healthy' || status === 'gemini_owes') status = 'they_owe';
+    },
+
+    /** The app handed the model the turn with a hidden note (hand back, declined hand-off, ...). */
+    noteAppTurn() {
+      if (paused) return;
+      expectModelTurn(now());
     },
 
     onModelActivity({ via, tool } = {}) {
@@ -728,7 +742,7 @@ export function createLiveness(opts = {}) {
         }
       }
 
-      if (status === 'gemini_owes' && phase !== 'hold' && canNudge() && geminiOwesSince != null) {
+      if (status === 'gemini_owes' && phase !== 'hold' && canNudge() && geminiOwesSince != null && !speechBurst && !heardTranscriptSpeech) {
         const owedMs = at - geminiOwesSince;
         const gapOk = lastReplyProbeAt == null || at - lastReplyProbeAt >= cfg.probeMinGapMs;
         if (owedMs >= cfg.probeAfterMs && gapOk && idle()) {
