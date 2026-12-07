@@ -816,4 +816,67 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   assert.equal(p.jump(20000).actions.length, 0, 'paused: no waiting line');
 }
 
+// Empty "turn done" (voiceActivity / turnComplete with no words) is not a reply: the debt stays and
+// the reply probe still fires. Replay of a call where the AI went quiet while the rep kept talking.
+{
+  const { live, jump } = harness();
+  live.requestPhase('human', 'model');
+  live.takeEvents();
+  live.takeActions();
+  finishCaller(live, jump);
+  assert.equal(live.status(), 'gemini_owes');
+  live.onModelActivity({ via: 'turn' });
+  live.onModelActivity({ via: 'turn' });
+  assert.equal(live.takeEvents().some((e) => e.type === 'model_activity'), false, 'empty turn: no model_activity');
+  assert.equal(live.status(), 'gemini_owes', 'empty turn keeps the debt');
+  let acts = [];
+  for (let i = 0; i < 8; i++) acts = acts.concat(jump(1000).actions);
+  assert.equal(acts.filter((a) => a.type === 'probe' && a.kind === 'reply_owed').length, 1, 'reply probe fires after empty turns');
+  // A spoken reply still clears it.
+  const w = harness();
+  w.live.requestPhase('human', 'model');
+  finishCaller(w.live, w.jump);
+  w.live.onModelActivity({ via: 'audio' });
+  assert.equal(w.live.status(), 'healthy');
+  // ivr: a silent turn is still the model waiting out a menu (unchanged).
+  const m = harness();
+  finishCaller(m.live, m.jump);
+  m.live.onModelActivity({ via: 'turn' });
+  assert.equal(m.live.status(), 'healthy', 'ivr: empty turn clears as before');
+}
+
+// Hold with no transcripts at all: a voice-length burst arms the phase check (grace from config).
+// An empty turn does not cancel it; a click-length burst does not arm it.
+{
+  const { live, jump } = harness({ holdSpeechGraceMs: 3000 });
+  live.requestPhase('hold', 'model');
+  live.takeEvents();
+  live.onCallerEnergy(2000);
+  jump(100);
+  live.onCallerEnergy(0);
+  jump(5000);
+  assert.equal(live.stats().probesSent, 0, 'click-length burst: no check');
+  const speak = (l, j, ms) => {
+    for (let i = 0; i < ms; i += 100) {
+      l.onCallerEnergy(2000);
+      j(100);
+    }
+    l.onCallerEnergy(2000);
+    j(800);
+  };
+  speak(live, jump, 900);
+  live.onModelActivity({ via: 'turn' });
+  let acts = [];
+  for (let i = 0; i < 4; i++) acts = acts.concat(jump(1000).actions);
+  assert.equal(acts.filter((a) => a.kind === 'phase_check').length, 1, 'voice burst without transcript arms the hold check');
+  // Real model activity after the burst cancels it, as before.
+  const w = harness({ holdSpeechGraceMs: 3000 });
+  w.live.requestPhase('hold', 'model');
+  speak(w.live, w.jump, 900);
+  w.live.onModelActivity({ via: 'audio' });
+  let wa = [];
+  for (let i = 0; i < 5; i++) wa = wa.concat(w.jump(1000).actions);
+  assert.equal(wa.some((a) => a.kind === 'phase_check'), false, 'model spoke: no hold check');
+}
+
 console.log('All liveness tests passed!');

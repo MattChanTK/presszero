@@ -13,6 +13,7 @@ import {
   GREET_KICK_MS,
   GREET_KICK_TEXT,
   FIRST_TURN_BACKSTOP_MS,
+  TRANSCRIPT_GAP_TURNS,
   BACKSTOP_QUIET_MS,
   FIRST_TURN_KICK_TEXT,
   REPLY_NOW_TEXT,
@@ -2519,6 +2520,52 @@ for (const direction of ['<no speech>', '{pause}']) {
     assert.equal(c.callRecord.events.some((e) => e.type === 'first_turn_backstop'), false, 'no backstop event when disabled');
     c.close();
   }
+}
+
+// Transcript gap: caller speech turns keep coming but Gemini sends no input transcript. After
+// TRANSCRIPT_GAP_TURNS turns, one transcript_gap event with counters only; a transcript resets it.
+{
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const quiet = Buffer.alloc(160, 0xff).toString('base64');
+  const st = { t: 0 };
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const events = [];
+  const callRecord = { callId: 'gap', callSid: 'CA_GAP', goal: 'Ask about hours', context: '', callerName: 'Alex', transcript: [], events: [], errors: [] };
+  createGeminiSession({
+    callRecord, apiKey: 'test-key', model: DEFAULT_GEMINI_LIVE_MODEL, voice: 'Charon', speakFirstDelayMs: 60000,
+    firstTurnBackstopMs: 0, now: () => st.t, onEvent: (e) => events.push(e),
+    createWebSocket: () => { const ws = new MockWebSocket('wss://gemini.test'); sockets.push(ws); return ws; },
+  }).attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_GAP', callSid: 'CA_GAP' } });
+  const ws = sockets[0];
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  const push = (payload, ms) => {
+    for (let i = 0; i < Math.max(1, Math.round(ms / 20)); i++) { st.t += 20; twilioWs.receive({ event: 'media', media: { payload } }); }
+  };
+  const turn = () => { push(loud, 600); push(quiet, 900); };
+  const gaps = () => callRecord.events.filter((e) => e.type === 'transcript_gap');
+  ws.receive({ serverContent: { inputTranscription: { text: 'Hello?' } } });
+  for (let i = 0; i < TRANSCRIPT_GAP_TURNS - 1; i++) turn();
+  assert.equal(gaps().length, 0, 'no event before the threshold');
+  turn();
+  assert.equal(gaps().length, 1, 'one transcript_gap at the threshold');
+  const gap = gaps()[0];
+  assert.equal(gap.callerTurns, TRANSCRIPT_GAP_TURNS);
+  assert.equal(gap.hears, true);
+  assert.ok(gap.framesIn > 0 && gap.batchesSent > 0, 'audio path counters present');
+  assert.equal(typeof gap.sinceTranscriptMs, 'number');
+  assert.equal(JSON.stringify(gap).includes('Hello'), false, 'no words in the event');
+  assert.ok(events.some((e) => e.type === 'transcript_gap'), 'emitted to the app');
+  turn();
+  turn();
+  assert.equal(gaps().length, 1, 'once per gap');
+  ws.receive({ serverContent: { inputTranscription: { text: 'Are you there?' } } });
+  for (let i = 0; i < TRANSCRIPT_GAP_TURNS; i++) turn();
+  assert.equal(gaps().length, 2, 'a transcript resets the count');
+  twilioWs.emit('close');
 }
 
 console.log('All Gemini bridge tests passed!');
