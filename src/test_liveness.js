@@ -879,4 +879,70 @@ assert.equal(LIVENESS_DEFAULTS.maxFailuresInWindow, 4);
   assert.equal(wa.some((a) => a.kind === 'phase_check'), false, 'model spoke: no hold check');
 }
 
+// Call 2026-12-07 10:31Z: after the member's answer the rep said "hello?" every 1-3 s. Each new burst
+// restarted the owed clock, so no probe ever went out. Now more caller speech keeps the debt's start;
+// the probe goes out at the next pause once 5 s are owed, never mid-burst.
+{
+  const { live, jump } = harness();
+  live.requestPhase('human', 'model');
+  live.takeEvents();
+  live.takeActions();
+  const burst = (ms) => {
+    let acts = [];
+    for (let i = 0; i < ms; i += 100) {
+      live.onCallerEnergy(2000);
+      acts = acts.concat(jump(100).actions);
+    }
+    return acts;
+  };
+  let acts = burst(500);
+  for (let round = 0; round < 6; round++) {
+    acts = acts.concat(jump(1000).actions); // short pause, then more talking
+    acts = acts.concat(burst(500));
+  }
+  const probes = acts.filter((a) => a.type === 'probe' && a.kind === 'reply_owed');
+  assert.equal(probes.length, 1, 'a rep talking in short bursts still gets the probe');
+  // Never mid-burst: a probe step always comes after the caller went quiet (callerEndQuietMs 800).
+}
+
+// The model is handed the turn: a long tool's result (the member's answer) or an app note (hand back).
+// To a person it owes a spoken line, so silence gets the reply probe. ivr and hold: nothing.
+{
+  const w = harness();
+  w.live.requestPhase('human', 'model');
+  w.live.setRuntime({ toolPending: true });
+  w.jump(5000);
+  w.live.setRuntime({ toolPending: false });
+  assert.equal(w.live.status(), 'gemini_owes', 'answer in after a long wait: the model owes a line');
+  let acts = [];
+  for (let i = 0; i < 7; i++) acts = acts.concat(w.jump(1000).actions);
+  assert.equal(acts.filter((a) => a.type === 'probe' && a.kind === 'reply_owed').length, 1, 'silent after the answer: probe');
+  // A quick tool (under 1 s) changes nothing.
+  const q = harness();
+  q.live.requestPhase('human', 'model');
+  q.live.setRuntime({ toolPending: true });
+  q.jump(200);
+  q.live.setRuntime({ toolPending: false });
+  assert.equal(q.live.status(), 'healthy');
+  // App note.
+  const n = harness();
+  n.live.requestPhase('human', 'model');
+  n.live.noteAppTurn();
+  assert.equal(n.live.status(), 'gemini_owes');
+  n.live.onModelActivity({ via: 'audio' });
+  assert.equal(n.live.status(), 'healthy', 'the model spoke: paid');
+  // Menu and hold never owe a line; paused ignores it.
+  for (const phase of ['ivr', 'hold']) {
+    const m = harness();
+    if (phase !== 'ivr') m.live.requestPhase(phase, 'model');
+    m.live.noteAppTurn();
+    assert.notEqual(m.live.status(), 'gemini_owes', `${phase}: no debt`);
+  }
+  const p = harness();
+  p.live.requestPhase('human', 'model');
+  p.live.setPaused(true);
+  p.live.noteAppTurn();
+  assert.notEqual(p.live.status(), 'gemini_owes', 'paused: no debt');
+}
+
 console.log('All liveness tests passed!');

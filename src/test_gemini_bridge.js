@@ -14,6 +14,8 @@ import {
   GREET_KICK_TEXT,
   FIRST_TURN_BACKSTOP_MS,
   TRANSCRIPT_GAP_TURNS,
+  TRANSCRIPT_GAP_RECONNECT_TURNS,
+  UNHEARD_CALLER_TEXT,
   BACKSTOP_QUIET_MS,
   FIRST_TURN_KICK_TEXT,
   REPLY_NOW_TEXT,
@@ -2533,11 +2535,12 @@ for (const direction of ['<no speech>', '{pause}']) {
   const sockets = [];
   const events = [];
   const callRecord = { callId: 'gap', callSid: 'CA_GAP', goal: 'Ask about hours', context: '', callerName: 'Alex', transcript: [], events: [], errors: [] };
-  createGeminiSession({
+  const gapSession = createGeminiSession({
     callRecord, apiKey: 'test-key', model: DEFAULT_GEMINI_LIVE_MODEL, voice: 'Charon', speakFirstDelayMs: 60000,
     firstTurnBackstopMs: 0, now: () => st.t, onEvent: (e) => events.push(e),
     createWebSocket: () => { const ws = new MockWebSocket('wss://gemini.test'); sockets.push(ws); return ws; },
-  }).attachTwilio(twilioWs);
+  });
+  gapSession.attachTwilio(twilioWs);
   twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_GAP', callSid: 'CA_GAP' } });
   const ws = sockets[0];
   ws.open();
@@ -2559,12 +2562,30 @@ for (const direction of ['<no speech>', '{pause}']) {
   assert.equal(typeof gap.sinceTranscriptMs, 'number');
   assert.equal(JSON.stringify(gap).includes('Hello'), false, 'no words in the event');
   assert.ok(events.some((e) => e.type === 'transcript_gap'), 'emitted to the app');
+  const unheardNotes = (socket) => socket.sent.filter((m) => m.clientContent?.turns?.[0]?.parts?.[0]?.text === UNHEARD_CALLER_TEXT).length;
+  assert.equal(unheardNotes(ws), 0, 'ivr: no note (a menu is not asked to repeat)');
   turn();
   turn();
   assert.equal(gaps().length, 1, 'once per gap');
   ws.receive({ serverContent: { inputTranscription: { text: 'Are you there?' } } });
   for (let i = 0; i < TRANSCRIPT_GAP_TURNS; i++) turn();
   assert.equal(gaps().length, 2, 'a transcript resets the count');
+
+  // A person: at the gap the AI is asked to have them repeat; still nothing after
+  // TRANSCRIPT_GAP_RECONNECT_TURNS more turns opens one fresh session.
+  gapSession.setPhase('human');
+  ws.receive({ serverContent: { inputTranscription: { text: 'Hello?' } } });
+  for (let i = 0; i < TRANSCRIPT_GAP_TURNS; i++) turn();
+  assert.equal(unheardNotes(ws), 1, 'human: one ask-to-repeat note at the gap');
+  for (let i = 0; i < TRANSCRIPT_GAP_RECONNECT_TURNS - 1; i++) turn();
+  assert.equal(sockets.length, 1, 'no reconnect yet');
+  turn();
+  assert.ok(callRecord.events.some((e) => e.type === 'transcript_gap_reconnect'), 'reconnect logged');
+  assert.equal(sockets.length, 2, 'one fresh session');
+  sockets[1].open();
+  sockets[1].receive({ setupComplete: {} });
+  for (let i = 0; i < 6; i++) turn();
+  assert.equal(sockets.length, 2, 'once per gap: no reconnect loop');
   twilioWs.emit('close');
 }
 

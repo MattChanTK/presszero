@@ -167,6 +167,15 @@ export const VAD_TRANSCRIPT_WATCHDOG_MS = 4000;
 export const TRANSCRIPT_GAP_TURNS = 3;
 /** A caller burst shorter than this is not a turn for the transcript-gap count. */
 export const TRANSCRIPT_GAP_MIN_SPEECH_MS = 400;
+/**
+ * Gemini stopped turning caller audio into words (calls 2026-12-07: audio and activity marks went
+ * out, no input transcript and no reply came back; a text note still worked). At the gap the AI is
+ * told to ask the person to repeat; this many more unheard turns open a fresh, transcript-seeded session.
+ */
+export const TRANSCRIPT_GAP_RECONNECT_TURNS = 3;
+export const UNHEARD_CALLER_TEXT =
+  'Hidden note, not from the caller. Do not mention it. The other person has spoken several times, but none of it reached you as words. ' +
+  'Say sorry briefly and ask them to repeat what they said, in one short line.';
 export const GREET_KICK_TEXT =
   'The call is connected. No one has spoken. Greet the other person now in one short line, then wait.';
 /** First-turn backstop: if the model has not spoken this long after the call starts, prompt it once (caller spoke or not). */
@@ -647,6 +656,7 @@ export function createGeminiSession({
   // logs one transcript_gap event with the audio path counters, to find why transcription stops.
   let turnsWithoutTranscript = 0;
   let transcriptGapLogged = false;
+  let transcriptGapReconnected = false;
   let transcriptMark = null;
   let vadResyncedForBurst = false;
   const bargeLeadIn = [];
@@ -972,6 +982,8 @@ export function createGeminiSession({
     // False while deaf or mute, so the app keeps the note until it hands the line back.
     if (!aiHears || !aiSpeaks) return false;
     sendHiddenTurn(text);
+    // An app note hands the model the turn: if it stays silent to a person, the reply probe follows.
+    live.noteAppTurn();
     return true;
   };
 
@@ -1520,7 +1532,11 @@ export function createGeminiSession({
     if (lastInputTranscriptAt != null && speechStartedAt != null && lastInputTranscriptAt >= speechStartedAt) return;
     if (!transcriptMark) markTranscriptPath();
     turnsWithoutTranscript += 1;
-    if (transcriptGapLogged || turnsWithoutTranscript < TRANSCRIPT_GAP_TURNS) return;
+    if (transcriptGapLogged) {
+      maybeReconnectForTranscriptGap(at);
+      return;
+    }
+    if (turnsWithoutTranscript < TRANSCRIPT_GAP_TURNS) return;
     transcriptGapLogged = true;
     // Counts only: no audio, no words.
     const event = {
@@ -1541,6 +1557,23 @@ export function createGeminiSession({
     callRecord.events.push({ time: new Date(at).toISOString(), ...event });
     emitEvent(event);
     notifyUpdate();
+    // A person keeps talking and the AI hears none of it: it asks them to repeat (text still reaches it).
+    if (live.phase() === 'human' && aiHears && aiSpeaks && geminiReady && !toolPendingNow()) {
+      callRecord.events.push({ time: new Date(at).toISOString(), type: 'unheard_caller_note' });
+      sendHiddenTurn(UNHEARD_CALLER_TEXT);
+    }
+  };
+
+  /** Still no words after the note: the session's audio input is stuck. Open a fresh one, once per gap. */
+  const maybeReconnectForTranscriptGap = (at) => {
+    if (transcriptGapReconnected) return;
+    if (turnsWithoutTranscript < TRANSCRIPT_GAP_TURNS + TRANSCRIPT_GAP_RECONNECT_TURNS) return;
+    if (!aiHears || !aiSpeaks || !geminiReady || reconnecting || hangupPending || closed) return;
+    transcriptGapReconnected = true;
+    const event = { type: 'transcript_gap_reconnect', callerTurns: turnsWithoutTranscript };
+    callRecord.events.push({ time: new Date(at).toISOString(), ...event });
+    emitEvent(event);
+    recoverFreshFromProbe(live.noteFailure('transcript_gap'));
   };
 
   const onCallerFrame = (pcmBuf) => {
@@ -2230,6 +2263,7 @@ export function createGeminiSession({
           lastInputTranscriptAt = now();
           turnsWithoutTranscript = 0;
           transcriptGapLogged = false;
+          transcriptGapReconnected = false;
           markTranscriptPath();
           const themKind = classifyNonSpeech(sc.inputTranscription.text);
           if (hangupPending && themKind !== 'silence') {

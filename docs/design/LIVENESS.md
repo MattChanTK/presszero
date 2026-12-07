@@ -54,10 +54,13 @@ That signal clears the Gemini-owes timer, succeeds an in-flight probe, and start
 | Who owes | When | If they stay silent | Phase |
 |---|---|---|---|
 | Gemini | Caller finished a turn and there has been no model activity | Hidden probe | `ivr` or `human`. Off in `hold` |
+| Gemini | It was handed the turn: a tool's result after a wait of 1 s or more (the member's answer), or an app note (`noteAppTurn`: hand back, declined hand-off) | Hidden probe | `human` only |
 | The other party | Model finished a spoken turn | a short varied check-in | any phase except `hold` |
 | Nobody | Hold, or a turn is in progress | Nothing | `hold`, or mid-turn |
 
-The timers are exclusive. Caller speech clears Gemini-owes until they finish.
+The timers are exclusive. Caller speech does not pay a reply Gemini owes (changed 2026-12-07: a rep saying "hello?" every 1-3 s used to restart the clock forever, so no probe went out). The debt keeps its start time and the probe waits for the caller to pause; it is never sent mid-burst.
+
+Transcript gap (bridge): `TRANSCRIPT_GAP_TURNS` (3) caller turns with no input transcript log `transcript_gap`; in `human` the AI gets `UNHEARD_CALLER_TEXT` (ask them to repeat), since a text note still reaches it when audio does not. `TRANSCRIPT_GAP_RECONNECT_TURNS` (3) more unheard turns open one fresh, transcript-seeded session (`transcript_gap_reconnect`, counts as one failure in the window). Once per gap; a transcript resets it.
 
 Caller turn end: RMS at or above `speechRmsThreshold` (350), then `callerEndQuietMs` (800) of quiet. Gemini's own end-of-activity also counts. Continuous loud audio never ends the turn, so it never probes. That is the airline hold bug: the old watchdog treated loud hold audio as a freeze.
 
