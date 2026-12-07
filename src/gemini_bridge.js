@@ -657,6 +657,7 @@ export function createGeminiSession({
   let turnsWithoutTranscript = 0;
   let transcriptGapLogged = false;
   let transcriptGapReconnected = false;
+  let unheardNoteAtTurn = null;
   let transcriptMark = null;
   let vadResyncedForBurst = false;
   const bargeLeadIn = [];
@@ -1532,43 +1533,50 @@ export function createGeminiSession({
     if (lastInputTranscriptAt != null && speechStartedAt != null && lastInputTranscriptAt >= speechStartedAt) return;
     if (!transcriptMark) markTranscriptPath();
     turnsWithoutTranscript += 1;
-    if (transcriptGapLogged) {
-      maybeReconnectForTranscriptGap(at);
-      return;
-    }
     if (turnsWithoutTranscript < TRANSCRIPT_GAP_TURNS) return;
-    transcriptGapLogged = true;
-    // Counts only: no audio, no words.
-    const event = {
-      type: 'transcript_gap',
-      callerTurns: turnsWithoutTranscript,
-      sinceTranscriptMs: lastInputTranscriptAt == null ? null : Math.max(0, at - lastInputTranscriptAt),
-      hears: aiHears,
-      speaks: aiSpeaks,
-      geminiReady,
-      activityOpen,
-      framesIn: stats.mediaFramesIn - transcriptMark.frames,
-      batchesSent: stats.audioBatchesSent - transcriptMark.batches,
-      serverContent: stats.serverContentCount - transcriptMark.serverContent,
-      modelAudioFrames: stats.modelAudioFrames - transcriptMark.modelAudio,
-      pendingFrames: pendingPcmFrames.length,
-      phase: live.phase(),
-    };
-    callRecord.events.push({ time: new Date(at).toISOString(), ...event });
-    emitEvent(event);
-    notifyUpdate();
-    // A person keeps talking and the AI hears none of it: it asks them to repeat (text still reaches it).
-    if (live.phase() === 'human' && aiHears && aiSpeaks && geminiReady && !toolPendingNow()) {
-      callRecord.events.push({ time: new Date(at).toISOString(), type: 'unheard_caller_note' });
-      sendHiddenTurn(UNHEARD_CALLER_TEXT);
+    if (!transcriptGapLogged) {
+      transcriptGapLogged = true;
+      // Counts only: no audio, no words.
+      const event = {
+        type: 'transcript_gap',
+        callerTurns: turnsWithoutTranscript,
+        sinceTranscriptMs: lastInputTranscriptAt == null ? null : Math.max(0, at - lastInputTranscriptAt),
+        hears: aiHears,
+        speaks: aiSpeaks,
+        geminiReady,
+        activityOpen,
+        framesIn: stats.mediaFramesIn - transcriptMark.frames,
+        batchesSent: stats.audioBatchesSent - transcriptMark.batches,
+        serverContent: stats.serverContentCount - transcriptMark.serverContent,
+        modelAudioFrames: stats.modelAudioFrames - transcriptMark.modelAudio,
+        pendingFrames: pendingPcmFrames.length,
+        phase: live.phase(),
+      };
+      callRecord.events.push({ time: new Date(at).toISOString(), ...event });
+      emitEvent(event);
+      notifyUpdate();
     }
+    recoverUnheardCaller(at);
   };
 
-  /** Still no words after the note: the session's audio input is stuck. Open a fresh one, once per gap. */
-  const maybeReconnectForTranscriptGap = (at) => {
-    if (transcriptGapReconnected) return;
-    if (turnsWithoutTranscript < TRANSCRIPT_GAP_TURNS + TRANSCRIPT_GAP_RECONNECT_TURNS) return;
+  /**
+   * A person keeps talking and the AI hears none of it. Only with a person on the line (phase human)
+   * and no tool call open (a fresh session would cancel the member's card). Step 1: a hidden note asks
+   * them to repeat (text still reaches the model). Step 2, only TRANSCRIPT_GAP_RECONNECT_TURNS unheard
+   * turns after that note: the session's audio input is stuck, open a fresh one, once per gap.
+   * Turns that pass while blocked (hold, menu, card open) never skip the note.
+   */
+  const recoverUnheardCaller = (at) => {
+    if (live.phase() !== 'human' || toolPendingNow()) return;
     if (!aiHears || !aiSpeaks || !geminiReady || reconnecting || hangupPending || closed) return;
+    if (unheardNoteAtTurn == null) {
+      unheardNoteAtTurn = turnsWithoutTranscript;
+      callRecord.events.push({ time: new Date(at).toISOString(), type: 'unheard_caller_note' });
+      sendHiddenTurn(UNHEARD_CALLER_TEXT);
+      return;
+    }
+    if (transcriptGapReconnected) return;
+    if (turnsWithoutTranscript - unheardNoteAtTurn < TRANSCRIPT_GAP_RECONNECT_TURNS) return;
     transcriptGapReconnected = true;
     const event = { type: 'transcript_gap_reconnect', callerTurns: turnsWithoutTranscript };
     callRecord.events.push({ time: new Date(at).toISOString(), ...event });
@@ -2264,6 +2272,7 @@ export function createGeminiSession({
           turnsWithoutTranscript = 0;
           transcriptGapLogged = false;
           transcriptGapReconnected = false;
+          unheardNoteAtTurn = null;
           markTranscriptPath();
           const themKind = classifyNonSpeech(sc.inputTranscription.text);
           if (hangupPending && themKind !== 'silence') {

@@ -2589,4 +2589,65 @@ for (const direction of ['<no speech>', '{pause}']) {
   twilioWs.emit('close');
 }
 
+// Transcript gap recovery is for a person only, and never with a tool call open: a card open (deferred
+// tool) or hold sees no ask-to-repeat and no fresh session (which would cancel the member's card).
+// Once unblocked, the note comes first; the reconnect needs TRANSCRIPT_GAP_RECONNECT_TURNS more.
+{
+  const loud = Buffer.alloc(160, linearToMulawSample(4000)).toString('base64');
+  const quiet = Buffer.alloc(160, 0xff).toString('base64');
+  const st = { t: 0 };
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const events = [];
+  const callRecord = { callId: 'gap2', callSid: 'CA_GAP2', goal: 'Ask about hours', context: '', callerName: 'Alex', transcript: [], events: [], errors: [] };
+  const s2 = createGeminiSession({
+    callRecord, apiKey: 'test-key', model: DEFAULT_GEMINI_LIVE_MODEL, voice: 'Charon', speakFirstDelayMs: 60000,
+    firstTurnBackstopMs: 0, now: () => st.t, onEvent: (e) => events.push(e),
+    onToolCall: ({ name }) => (name === 'request_user_input' ? { defer: true } : { response: { ok: true } }),
+    createWebSocket: () => { const ws = new MockWebSocket('wss://gemini.test'); sockets.push(ws); return ws; },
+  });
+  s2.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_GAP2', callSid: 'CA_GAP2' } });
+  const ws = sockets[0];
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  const push = (payload, ms) => {
+    for (let i = 0; i < Math.max(1, Math.round(ms / 20)); i++) { st.t += 20; twilioWs.receive({ event: 'media', media: { payload } }); }
+  };
+  const turn = () => { push(loud, 600); push(quiet, 900); };
+  const notes = () => ws.sent.filter((m) => m.clientContent?.turns?.[0]?.parts?.[0]?.text === UNHEARD_CALLER_TEXT).length;
+  const reconnects = () => callRecord.events.filter((e) => e.type === 'transcript_gap_reconnect').length;
+  const blocked = 2 * (TRANSCRIPT_GAP_TURNS + TRANSCRIPT_GAP_RECONNECT_TURNS);
+
+  // Hold: music or voice bursts with no transcript never reconnect.
+  s2.setPhase('hold');
+  ws.receive({ serverContent: { inputTranscription: { text: 'Hello?' } } });
+  for (let i = 0; i < blocked; i++) turn();
+  assert.equal(notes(), 0, 'hold: no note');
+  assert.equal(reconnects(), 0, 'hold: no reconnect');
+  assert.equal(sockets.length, 1);
+
+  // A person, card open: no note, no reconnect, no tool_cancelled.
+  s2.setPhase('human');
+  ws.receive({ serverContent: { inputTranscription: { text: 'Hello?' } } });
+  ws.receive({ toolCall: { functionCalls: [{ id: 'card1', name: 'request_user_input', args: { field_type: 'dob' } }] } });
+  for (let i = 0; i < blocked; i++) turn();
+  assert.equal(notes(), 0, 'card open: no note');
+  assert.equal(reconnects(), 0, 'card open: no reconnect');
+  assert.equal(sockets.length, 1, 'card open: same session');
+  assert.equal(events.some((e) => e.type === 'tool_cancelled'), false, 'card not cancelled');
+
+  // Card answered: the next unheard turn gets the note first; reconnect only after more turns.
+  s2.replyTool({ id: 'card1', name: 'request_user_input', response: { status: 'skipped' } });
+  turn();
+  assert.equal(notes(), 1, 'note first once unblocked');
+  assert.equal(reconnects(), 0, 'no reconnect with the note');
+  for (let i = 0; i < TRANSCRIPT_GAP_RECONNECT_TURNS - 1; i++) turn();
+  assert.equal(reconnects(), 0, 'not yet');
+  turn();
+  assert.equal(reconnects(), 1, 'reconnect after the note and more unheard turns');
+  twilioWs.emit('close');
+}
+
 console.log('All Gemini bridge tests passed!');
