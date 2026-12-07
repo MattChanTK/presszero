@@ -2,6 +2,12 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-07 Engine sets hold on hold music (APP-006, presszero-app)
+- `flushTurn`: a hold-music turn now calls `requestPhase('hold', 'engine')`, updates `callRecord.phase` and emits a `state` event. Before, the app had to call `setPhase('hold')` from the transcript.
+- Leaving hold is unchanged: the model calls `set_phase('human')` when a person speaks. Speech never sets hold.
+- Tests: `test_bridge_events.js` (music sets hold once, source `engine`, speech does not); `test_gemini_bridge.js` counts the extra update.
+- Decision: late time-bound app notes (APP-006 part 2) are not an engine fix. `sendHiddenTurn` already refuses while reconnecting; the app's own queue sends them late, so that fix goes in presszero-app.
+
 ## 2026-12-06 Adopter docs: pick your path, safety, CONTRIBUTING, SECURITY
 - README: "Pick your path" table (MCP server, CLI, package), longer Safety & Compliance (AI disclosure, TCPA note, consent, cost limits, caller ID), repo layout note that `kit/`, `AGENTS.md`, `.claude/`, `.gemini/` are maintainer tooling.
 - New `CONTRIBUTING.md` (setup, free tests, PR rules, layout) and `SECURITY.md` (private reporting, scope, safe running).
