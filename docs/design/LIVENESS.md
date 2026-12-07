@@ -157,13 +157,15 @@ Test only, off by default: `--test-goaway-after <sec>` or `TEST_GOAWAY_AFTER` ru
 
 ## 6. Events and config
 
-Events added: `model_activity`, `probe_sent`, `probe_timeout`, `phase_change`, `check_in_sent`, `check_in_exhausted`, `reconnect` (`cause`, `mode`, `failuresInWindow`, `backoffMs`), `probe_unanswered` (phase ask), `note_sent` (`unheard_turn`), `note_capped` (`unheard_turn`, `sent`), `stage_direction_dropped` (bridge, `chars` only).
+Events added: `model_activity`, `probe_sent`, `probe_timeout`, `phase_change`, `check_in_sent`, `check_in_exhausted`, `reconnect` (`cause`, `mode`, `failuresInWindow`, `backoffMs`), `probe_unanswered` (phase ask), `note_sent` (`unheard_turn`, `tool_wait` with `try`), `note_capped` (`unheard_turn`, `sent`), `stage_direction_dropped` (bridge, `chars` only).
 
 Removed: `gemini_deaf_watchdog`, `fresh_resume_wake`.
 
 Stats: `probesSent`, `probesAnswered`, `probeTimeouts`, `probeAnswerLatency` (p50, p95), `checkInsSent`, `reconnects`, `phaseChanges`, `callerTurnsNeverEnded`.
 
-Knobs on `createGeminiSession`, defaults in `LIVENESS_DEFAULTS`: `probeAfterMs` 5000, `probeAckMs` 3000, `probeMinGapMs` 20000, `callerEndQuietMs` 800, `modelBusyWindowMs` 2000, `theirSilenceMs` 12000, `stillThereMaxTries` 2, `holdSpeechGraceMs` 12000, `holdCheckMinGapMs` 60000, `pendingAudioMaxMs` 60000, `maxFailuresInWindow` 4, `failureWindowMs` 60000, `backoffMs` `[0, 500, 1000, 2000, 4000]`, `connectTimeoutMs` 8000, `speechRmsThreshold` 350, `initialPhase` `ivr`, `callerTurnOpenMs` 30000, `phaseAskExchanges` 2.
+Knobs on `createGeminiSession`, defaults in `LIVENESS_DEFAULTS`: `probeAfterMs` 5000, `probeAckMs` 3000, `probeMinGapMs` 20000, `callerEndQuietMs` 800, `modelBusyWindowMs` 2000, `theirSilenceMs` 12000, `stillThereMaxTries` 2, `holdSpeechGraceMs` 12000, `holdCheckMinGapMs` 60000, `pendingAudioMaxMs` 60000, `maxFailuresInWindow` 4, `failureWindowMs` 60000, `backoffMs` `[0, 500, 1000, 2000, 4000]`, `connectTimeoutMs` 8000, `speechRmsThreshold` 350, `initialPhase` `ivr`, `callerTurnOpenMs` 30000, `phaseAskExchanges` 2, `toolWaitNoteMs` 0 (off), `toolWaitNoteMaxTries` 2.
+
+Tool waits: nudges stay off while a tool is pending. A tool pending 1 s or more restarts the they-owe and Gemini-owes clocks when it clears, and the next spoken turn (the result) arms the quiet count from zero. Check-ins also wait for the model to be idle, so a note never cuts off its answer. With `toolWaitNoteMs` set, a quiet wait gets `TOOL_WAIT_NOTE_TEXT` (a short waiting line, not a check-in).
 
 `faultInjection: { dropGeminiOutputAfterMs }` ignores Gemini output on the first socket after that delay. Off by default. Not settable from the MCP server. For a live test the owner runs by hand.
 
