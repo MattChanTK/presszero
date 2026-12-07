@@ -1137,4 +1137,49 @@ for (const deaf of [false, true]) {
   session.close();
 }
 
+// APP-006: hold music moves the engine to hold by itself, once, with a state event.
+{
+  const rec = record();
+  const twilioWs = new MockWS();
+  twilioWs.readyState = WebSocket.OPEN;
+  let ws = null;
+  const events = [];
+  const session = createGeminiSession({
+    callRecord: rec,
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    speakFirstDelayMs: 60000,
+    bargeIn: false,
+    onEvent: (event) => events.push(event),
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_HM', callSid: 'CA_HM' } });
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  const holdStates = () => events.filter((e) => e.type === 'state' && e.phase === 'hold').length;
+  assert.notEqual(rec.phase, 'hold');
+  ws.receive({ serverContent: { inputTranscription: { text: '[hold music]' } } });
+  ws.receive({ serverContent: { turnComplete: true } });
+  assert.equal(rec.phase, 'hold', 'hold music sets hold without set_phase');
+  assert.equal(holdStates(), 1, 'one state event for the app');
+  const change = rec.events.find((e) => e.type === 'phase_change' && e.to === 'hold');
+  assert.equal(change?.source, 'engine');
+  ws.receive({ serverContent: { inputTranscription: { text: '\u266a' } } });
+  ws.receive({ serverContent: { turnComplete: true } });
+  assert.equal(holdStates(), 1, 'more music: no second change');
+  // A person comes back: the model sets human as before.
+  ws.receive({ toolCall: { functionCalls: [{ id: 'hm1', name: 'set_phase', args: { phase: 'human' } }] } });
+  assert.equal(rec.phase, 'human');
+  // Plain speech never sets hold.
+  ws.receive({ serverContent: { inputTranscription: { text: 'Thanks for holding.' } } });
+  ws.receive({ serverContent: { turnComplete: true } });
+  assert.equal(rec.phase, 'human', 'speech does not move to hold');
+  session.close();
+}
+
 console.log('Bridge events and barge-in off passed.');

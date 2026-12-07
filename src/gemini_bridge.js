@@ -754,6 +754,13 @@ export function createGeminiSession({
           emitEvent({ type: 'transcript', speaker: 'system', text: '(Hold music)', partial: false });
           if (logTranscripts) console.log('[THEM] (Hold music)');
         }
+        // Hold music means hold: the engine sets the phase itself, so its hold rules apply
+        // even if the model forgets set_phase. The model sets human when a person speaks.
+        if (live.requestPhase('hold', 'engine').changed) {
+          callRecord.phase = live.phase();
+          drainLiveness();
+          emitState();
+        }
         notifyUpdate();
       } else if (currentSpeaker === 'ai' && isBracketOnlyText(text)) {
         // Stage directions such as [On hold] are not speech and not resume context.
