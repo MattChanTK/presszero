@@ -2,6 +2,13 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-08 Stock mode: A/B test switch, Gemini drives (E0)
+- Why: the bug hunt asks whether the engine's own turn control causes the talk-over, early key presses and silences: local VAD `activityStart`/`activityEnd` (400 ms end silence, 4 s transcript watchdog, 6 s cap) and hidden notes (greet kick, first-turn backstop, liveness probes, check-ins, phase ask, unheard notes, reply-now, sorry-go-ahead). Stock mode lets the same app compare "we control Gemini" (default) with "Gemini drives".
+- `gemini_bridge.js`: `stockMode` option, else `PRESSZERO_STOCK_MODE=1`. Off by default; default setup is byte-identical (tested). On: `automaticActivityDetection.disabled: false` (optional `stockVad` or `PRESSZERO_STOCK_*` tuning, else API defaults), no engine activity signals, no local barge-in, only `serverContent.interrupted` clears. Every engine note logs `would_send` (kind only) and is not sent; liveness does not tick (no probe, check-in, reconnect or hangup of its own). App notes, tools, deaf/mute, goodbye hangup and socket reconnects unchanged. Deafen sends `audioStreamEnd`. Event `stock_mode`; `state` carries `stockMode: true`.
+- Setup fields checked against the Live API reference (ai.google.dev/api/live, AutomaticActivityDetection) and capabilities guide (VAD section).
+- Not yet run on a live call. Watch: phone echo of the AI's own voice may trigger Gemini's barge-in (the engine's echo grace is off); hold music may count as activity; no greet means a silent line until someone speaks.
+- Tests: `src/test_stock_mode.js` (added to `KIT_CHECKS`).
+
 ## 2026-12-07 AI owes a line after the member's turn; unheard caller recovery
 - Bug (presszero-app call 10:31Z): after the member's answer the AI said nothing for 29 s. Input transcription had stopped (audio and activity marks still went out; a text note later woke it). No probe went out because the rep said "hello?" every 1-3 s and each burst restarted the owed clock.
 - `liveness`: caller speech no longer pays a reply the model owes; the debt keeps its start time and the probe waits for a pause (never mid-burst). A tool result after a wait of 1 s or more, and an app note (`noteAppTurn`, called by the bridge's `sendHiddenTurn` for app notes), hand the model the turn: in `human` it owes a line, silence gets the reply probe. `ivr`, `hold` and paused: nothing.
