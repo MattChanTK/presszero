@@ -180,6 +180,8 @@ session.setSpeaking(false); // AI mute: nothing it says reaches the line
 session.interrupt(); // with caller audio: cut in. With none: clear playback only.
 ```
 
+**Stock mode (test switch, off by default).** `stockMode: true`, or `PRESSZERO_STOCK_MODE=1` in the environment when the option is not passed, lets Gemini drive the call: Gemini's own activity detection finds turns and barge-in, and the engine sends no hidden notes of its own (greet kick, first-turn backstop, liveness probes and check-ins, reply-now). Tools, app notes (`sendHiddenTurn`), `setHearing` / `setSpeaking` and goodbye hangup work as usual. It is for A/B tests against the default. Optional tuning, unset = Gemini's defaults: `PRESSZERO_STOCK_SILENCE_MS`, `PRESSZERO_STOCK_PREFIX_MS`, `PRESSZERO_STOCK_START_SENSITIVITY` / `PRESSZERO_STOCK_END_SENSITIVITY` (`HIGH` or `LOW`), or the `stockVad` option (`{ silenceDurationMs, prefixPaddingMs, startOfSpeechSensitivity, endOfSpeechSensitivity }`, Live API names).
+
 `HARD_BLOCKED_FIELDS` (`full_ssn`, `full_card_pan`, `card_cvv`, `pin`, `password`, `security_answer`, `binding_consent`) cannot be turned on through `promptFields`, `askLiveKeys`, or `fieldOverrides`. `counters()` reports audio batches sent, input transcriptions, model audio frames, and turnComplete. Error text has keys and credential URLs removed before it is logged. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## MCP Server (Use From Any AI Agent)

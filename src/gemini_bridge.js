@@ -153,6 +153,62 @@ export const LIVE_ACTIVITY_DETECTION = {
   activityHandling: 'START_OF_ACTIVITY_INTERRUPTS',
   disabled: true,
 };
+/**
+ * Stock mode (A/B test switch, off by default): Gemini drives. Its own activity detection finds turns
+ * and barge-in, and the engine sends no hidden notes of its own. `stockMode` option, else
+ * PRESSZERO_STOCK_MODE=1. Optional VAD tuning: PRESSZERO_STOCK_SILENCE_MS, PRESSZERO_STOCK_PREFIX_MS,
+ * PRESSZERO_STOCK_START_SENSITIVITY / PRESSZERO_STOCK_END_SENSITIVITY (HIGH or LOW). Unset = API default.
+ * https://ai.google.dev/api/live (AutomaticActivityDetection)
+ */
+export function stockModeFromEnv(env = process.env) {
+  const v = String(env?.PRESSZERO_STOCK_MODE ?? '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes' || v === 'on';
+}
+
+/** Stock-mode VAD tuning from env. Only set fields are returned. */
+export function stockVadFromEnv(env = process.env) {
+  const out = {};
+  const ms = (name) => {
+    const raw = env?.[name];
+    if (raw == null || String(raw).trim() === '') return null;
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= 0 ? n : null;
+  };
+  const sens = (name, prefix) => {
+    const raw = String(env?.[name] ?? '').trim().toUpperCase();
+    return raw === 'HIGH' || raw === 'LOW' ? `${prefix}_SENSITIVITY_${raw}` : null;
+  };
+  const start = sens('PRESSZERO_STOCK_START_SENSITIVITY', 'START');
+  const end = sens('PRESSZERO_STOCK_END_SENSITIVITY', 'END');
+  const prefix = ms('PRESSZERO_STOCK_PREFIX_MS');
+  const silence = ms('PRESSZERO_STOCK_SILENCE_MS');
+  if (start) out.startOfSpeechSensitivity = start;
+  if (end) out.endOfSpeechSensitivity = end;
+  if (prefix != null) out.prefixPaddingMs = prefix;
+  if (silence != null) out.silenceDurationMs = silence;
+  return out;
+}
+
+/** Live API realtimeInputConfig. Default: engine VAD (unchanged). Stock: Gemini's automatic detection. */
+export function buildRealtimeInputConfig({ stockMode = false, stockVad = {} } = {}) {
+  if (!stockMode) {
+    return {
+      activityHandling: LIVE_ACTIVITY_DETECTION.activityHandling,
+      automaticActivityDetection: {
+        disabled: LIVE_ACTIVITY_DETECTION.disabled,
+      },
+    };
+  }
+  const vad = {};
+  for (const key of ['startOfSpeechSensitivity', 'endOfSpeechSensitivity', 'prefixPaddingMs', 'silenceDurationMs']) {
+    if (stockVad && stockVad[key] != null) vad[key] = stockVad[key];
+  }
+  return {
+    activityHandling: 'START_OF_ACTIVITY_INTERRUPTS',
+    automaticActivityDetection: { disabled: false, ...vad },
+  };
+}
+
 export const GREET_KICK_MS = 2000;
 export const BARGE_SUSTAIN_MS = 1000;
 export const BARGE_IN_MAX_GRACE_MS = 500;
@@ -491,6 +547,8 @@ export function createGeminiSession({
   logTranscripts = true,
   extraTools = [],
   onToolCall,
+  stockMode: stockModeOpt,
+  stockVad: stockVadOpt,
   systemInstruction,
   promptFields,
   askLiveKeys,
@@ -521,6 +579,18 @@ export function createGeminiSession({
   callRecord.events = callRecord.events || [];
   callRecord.errors = callRecord.errors || [];
   callRecord.transcript = callRecord.transcript || [];
+  // Stock mode: option wins, else env. Off by default (nothing below changes when off).
+  const stockMode = stockModeOpt === undefined ? stockModeFromEnv() : Boolean(stockModeOpt);
+  const stockVad = stockMode ? (stockVadOpt && typeof stockVadOpt === 'object' ? stockVadOpt : stockVadFromEnv()) : {};
+  if (stockMode) {
+    callRecord.stockMode = true;
+    callRecord.events.push({
+      time: new Date().toISOString(),
+      type: 'stock_mode',
+      on: true,
+      vad: buildRealtimeInputConfig({ stockMode, stockVad }).automaticActivityDetection,
+    });
+  }
 
   let twilioWs = null;
   let streamSid = null;
@@ -757,6 +827,7 @@ export function createGeminiSession({
       phase: callRecord.phase || live.phase(),
       geminiReady,
       reconnecting,
+      ...(stockMode ? { stockMode: true } : {}),
     };
     const sig = `${snapshot.phase}|${snapshot.geminiReady}|${snapshot.reconnecting}`;
     if (sig === lastStateSig) return;
@@ -933,8 +1004,17 @@ export function createGeminiSession({
     scheduling: 'SILENT',
   });
 
-  const sendHiddenTurn = (text) => {
+  // Engine-originated note. Stock mode: never sent; logs `would_send` with the kind only.
+  const sendHiddenTurn = (text, kind = 'engine') => {
     if (closed || !geminiReady) return;
+    if (stockMode) {
+      callRecord.events.push({ time: new Date().toISOString(), type: 'would_send', kind });
+      return;
+    }
+    sendNoteNow(text);
+  };
+
+  const sendNoteNow = (text) => {
     // Deaf or mute: the app holds the line. No engine note (probe, check-in, reply-now,
     // mid-sentence wake, greet, sorry) goes out; the app's hand-back note follows the switch back.
     if (!aiHears || !aiSpeaks) {
@@ -982,7 +1062,8 @@ export function createGeminiSession({
     if (closed || !geminiReady || typeof text !== 'string' || !text) return false;
     // False while deaf or mute, so the app keeps the note until it hands the line back.
     if (!aiHears || !aiSpeaks) return false;
-    sendHiddenTurn(text);
+    // App notes go out in stock mode too: only engine notes are switched off.
+    sendNoteNow(text);
     // An app note hands the model the turn: if it stays silent to a person, the reply probe follows.
     live.noteAppTurn();
     return true;
@@ -1011,6 +1092,8 @@ export function createGeminiSession({
       pendingPcmFrames.length = 0;
       resetVad('deaf');
       cancelGreet();
+      // Stock mode has no activityEnd to close a turn: audioStreamEnd flushes Gemini's cached audio.
+      if (stockMode && geminiReady) sendToGemini({ realtimeInput: { audioStreamEnd: true } });
     } else {
       resetVad('hearing');
     }
@@ -1059,10 +1142,15 @@ export function createGeminiSession({
     }
     publishLivenessStats();
     for (const act of acts) {
+      // Stock mode: liveness never acts (its tick does not run). Safety net: log the kind, send nothing.
+      if (stockMode) {
+        callRecord.events.push({ time: new Date().toISOString(), type: 'would_send', kind: act.kind || act.type });
+        continue;
+      }
       if (act.type === 'probe' || act.type === 'check_in' || act.type === 'end_politely') {
         const label = act.type === 'probe' ? `probe ${act.kind}` : act.type;
         console.log(`[CALL ${callRecord.callId}] ${label}`);
-        sendHiddenTurn(act.text);
+        sendHiddenTurn(act.text, act.kind || act.type);
       } else if (act.type === 'probe_timeout') {
         recoverFreshFromProbe(act.decision);
       }
@@ -1200,6 +1288,7 @@ export function createGeminiSession({
   };
 
   const maybeScheduleSpeakFirst = () => {
+    if (stockMode) return; // Gemini drives: no greet kick.
     if (closed || speakFirstTriggered || greetCancelled || speakFirstTimer || callRecord.transcript.length > 0) {
       return;
     }
@@ -1209,12 +1298,12 @@ export function createGeminiSession({
   };
 
   const maybeFireGreet = () => {
-    if (greetArmedAt == null || greetCancelled || speakFirstTriggered || closed || !geminiReady || !streamSid) return;
+    if (stockMode || greetArmedAt == null || greetCancelled || speakFirstTriggered || closed || !geminiReady || !streamSid) return;
     if (callRecord.transcript.length > 0) return;
     if (now() - greetArmedAt < speakFirstDelayMs) return;
     speakFirstTriggered = true;
     cancelSpeakFirst();
-    sendHiddenTurn(GREET_KICK_TEXT);
+    sendHiddenTurn(GREET_KICK_TEXT, 'greet');
   };
   const cancelBackstop = () => {
     if (backstopTimer) { clearTimeout(backstopTimer); backstopTimer = null; }
@@ -1223,7 +1312,7 @@ export function createGeminiSession({
   // model's first line. Once caller sound (or a transcript) has cancelled the greet, prompt the model
   // once at firstTurnBackstopMs after start, after a short quiet gap, if it has not spoken yet.
   const backstopBlocked = () =>
-    firstTurnBackstopMs <= 0 || backstopFired || speakFirstTriggered || closed || !geminiReady || !streamSid ||
+    stockMode || firstTurnBackstopMs <= 0 || backstopFired || speakFirstTriggered || closed || !geminiReady || !streamSid ||
     toolPendingNow() ||
     greetArmedAt == null || lastBotAudioAtMs != null || aiTurnInProgress ||
     !(greetCancelled || callRecord.transcript.length > 0);
@@ -1242,10 +1331,10 @@ export function createGeminiSession({
     cancelSpeakFirst();
     cancelBackstop();
     callRecord.events.push({ time: new Date(t).toISOString(), type: 'first_turn_backstop', waitedMs: waited });
-    sendHiddenTurn(FIRST_TURN_KICK_TEXT);
+    sendHiddenTurn(FIRST_TURN_KICK_TEXT, 'first_turn_backstop');
   };
   const maybeArmBackstop = (ms) => {
-    if (backstopTimer || firstTurnBackstopMs <= 0 || backstopFired || closed) return;
+    if (stockMode || backstopTimer || firstTurnBackstopMs <= 0 || backstopFired || closed) return;
     const delay = ms ?? (greetArmedAt == null ? firstTurnBackstopMs : Math.max(0, firstTurnBackstopMs - (now() - greetArmedAt)));
     backstopTimer = armTimer(() => { backstopTimer = null; maybeFireBackstop(); }, delay);
   };
@@ -1296,7 +1385,7 @@ export function createGeminiSession({
       reason: cancelReason,
     });
     notifyUpdate();
-    sendHiddenTurn('The call continues. The caller just spoke. Answer them now. Do not end the call.');
+    sendHiddenTurn('The call continues. The caller just spoke. Answer them now. Do not end the call.', 'hangup_cancelled');
   };
 
   // Twilio echoes a mark after every media frame queued before it has played.
@@ -1419,6 +1508,7 @@ export function createGeminiSession({
   };
 
   const sendActivity = (kind, reason) => {
+    if (stockMode) return; // Gemini's own activity detection: the engine never sends activity signals.
     sendToGemini({ realtimeInput: { [kind]: {} } });
     if (kind === 'activityStart') {
       activityOpen = true;
@@ -1477,7 +1567,7 @@ export function createGeminiSession({
     logVad('barge_clear', { reason });
     if (!speechActive) {
       closeActivity('barge_' + reason);
-      if (bargeSpeechDur < BARGE_MIN_CONTENT_MS) sendHiddenTurn(SORRY_GO_AHEAD_TEXT);
+      if (bargeSpeechDur < BARGE_MIN_CONTENT_MS) sendHiddenTurn(SORRY_GO_AHEAD_TEXT, 'sorry_go_ahead');
       clearBargeFlags();
     }
   };
@@ -1571,11 +1661,12 @@ export function createGeminiSession({
     if (!aiHears || !aiSpeaks || !geminiReady || reconnecting || hangupPending || closed) return;
     if (unheardNoteAtTurn == null) {
       unheardNoteAtTurn = turnsWithoutTranscript;
-      callRecord.events.push({ time: new Date(at).toISOString(), type: 'unheard_caller_note' });
-      sendHiddenTurn(UNHEARD_CALLER_TEXT);
+      if (!stockMode) callRecord.events.push({ time: new Date(at).toISOString(), type: 'unheard_caller_note' });
+      sendHiddenTurn(UNHEARD_CALLER_TEXT, 'unheard_caller');
       return;
     }
-    if (transcriptGapReconnected) return;
+    // Stock mode: no engine-triggered reconnect.
+    if (stockMode || transcriptGapReconnected) return;
     if (turnsWithoutTranscript - unheardNoteAtTurn < TRANSCRIPT_GAP_RECONNECT_TURNS) return;
     transcriptGapReconnected = true;
     const event = { type: 'transcript_gap_reconnect', callerTurns: turnsWithoutTranscript };
@@ -1584,7 +1675,39 @@ export function createGeminiSession({
     recoverFreshFromProbe(live.noteFailure('transcript_gap'));
   };
 
+  // Stock mode: observe only. Local RMS still feeds the transcript-gap log and liveness counters,
+  // but opens no activity, does no barge-in, echo grace, watchdog or cap, and fires no kick.
+  const onCallerFrameStock = (pcmBuf) => {
+    const at = now();
+    if (lineAudible(at)) {
+      speechActive = false;
+      speechStartedAt = null;
+      lastSpeechAt = null;
+      return;
+    }
+    const rms = computePcm16Rms(pcmBuf);
+    if (rms >= speechThreshold(at)) {
+      if (!speechActive) {
+        speechActive = true;
+        speechStartedAt = at;
+      }
+      lastSpeechAt = at;
+      lastLoudAt = at;
+      live.onCallerEnergy(rms);
+    } else if (speechActive && lastSpeechAt != null && at - lastSpeechAt >= ACTIVITY_END_SILENCE_MS) {
+      const speechMs = lastSpeechAt - speechStartedAt;
+      speechActive = false;
+      noteCallerTurnForTranscriptGap(at, speechMs);
+      speechStartedAt = null;
+      lastSpeechAt = null;
+    }
+  };
+
   const onCallerFrame = (pcmBuf) => {
+    if (stockMode) {
+      onCallerFrameStock(pcmBuf);
+      return;
+    }
     const at = now();
     if (lineAudible(at)) {
       speechActive = false;
@@ -1626,7 +1749,7 @@ export function createGeminiSession({
         closeActivity('silence');
         live.onServerCallerTurnEnd();
         if (bargeDetectedAt && bargeCleared && bargeSpeechDur < BARGE_MIN_CONTENT_MS) {
-          sendHiddenTurn(SORRY_GO_AHEAD_TEXT);
+          sendHiddenTurn(SORRY_GO_AHEAD_TEXT, 'sorry_go_ahead');
         }
         clearBargeFlags();
       }
@@ -1746,6 +1869,12 @@ export function createGeminiSession({
   const interrupt = () => {
     if (closed) return;
     cancelGreet();
+    if (stockMode) {
+      // No activityStart in stock mode: only clear what is queued on the line.
+      sendTwilioClear();
+      logVad('barge_clear', { reason: 'orchestrator' });
+      return;
+    }
     const hasCallerAudio = speechActive || bargeLeadIn.length > 0;
     if (!hasCallerAudio) {
       sendTwilioClear();
@@ -2063,12 +2192,7 @@ export function createGeminiSession({
             },
             ...buildThinkingConfig(model, thinkingBudget, thinkingLevel),
           },
-          realtimeInputConfig: {
-            activityHandling: LIVE_ACTIVITY_DETECTION.activityHandling,
-            automaticActivityDetection: {
-              disabled: LIVE_ACTIVITY_DETECTION.disabled,
-            },
-          },
+          realtimeInputConfig: buildRealtimeInputConfig({ stockMode, stockVad }),
           // languageCodes is a hint, not a hard lock. Empty means auto-detect, which
           // transcribed English as Spanish and German on call 4234b3135d3a.
           inputAudioTranscription: { languageCodes: [language] },
@@ -2225,7 +2349,7 @@ export function createGeminiSession({
         flushPendingAudio();
         if (pendingMidSentence) {
           pendingMidSentence = false;
-          sendHiddenTurn(MID_SENTENCE_WAKE_TEXT);
+          sendHiddenTurn(MID_SENTENCE_WAKE_TEXT, 'mid_sentence_wake');
         } else {
           maybeScheduleSpeakFirst();
           maybeArmBackstop();
@@ -2513,11 +2637,12 @@ export function createGeminiSession({
           // and the person is still waiting, so they still get the note.
           const endingCall = hangupPending || hangupAwaitingGoodbye || hangupCloseAudioAfterTurn;
           if (replyNowAfterTools && !endingCall) {
-            callRecord.events.push({ time: new Date().toISOString(), type: 'reply_now_note' });
+            // Stock mode: sendHiddenTurn logs would_send and sends nothing.
+            if (!stockMode) callRecord.events.push({ time: new Date().toISOString(), type: 'reply_now_note' });
             // Reply-now already asks for the first reply: never stack a backstop kick on it.
             backstopFired = true;
             cancelBackstop();
-            sendHiddenTurn(REPLY_NOW_TEXT);
+            sendHiddenTurn(REPLY_NOW_TEXT, 'reply_now');
           }
         } finally {
           toolCallInFlight = false;
@@ -2624,7 +2749,9 @@ export function createGeminiSession({
       reconnecting,
       geminiReady,
     });
-    live.tick();
+    // Stock mode: liveness keeps state and counters but never ticks, so it sends no probe or
+    // check-in and records no probe timeout (no reconnect or hangup of its own).
+    if (!stockMode) live.tick();
     drainLiveness();
   }, tickMs);
   if (typeof livenessTimer.unref === 'function') livenessTimer.unref();

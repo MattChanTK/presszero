@@ -30,7 +30,8 @@
     "test-liveness": "node src/test_liveness.js",
     "test-package": "node src/test_package_exports.js",
     "test-bridge-events": "node src/test_bridge_events.js",
-    "test-tunnel": "node src/test_tunnel.js"
+    "test-tunnel": "node src/test_tunnel.js",
+    "test-stock-mode": "node src/test_stock_mode.js"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

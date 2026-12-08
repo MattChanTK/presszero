@@ -62,4 +62,5 @@ For other Node.js apps, `presszero` / `presszero/gemini-bridge` export `createGe
 | `src/test_liveness.js` | Liveness timers and the airline hold replay (run by `kit/tools/check.sh`) | |
 | `src/test_package_exports.js` | Self-import of `presszero`, `presszero/audio`, `presszero/gemini-bridge`, `presszero/tunnel` (run by `kit/tools/check.sh`) | |
 | `src/test_bridge_events.js` | `bargeIn: false`, `interrupt()`, live `onEvent`, hard-blocked fields, blind line audio, `setHearing` / `setSpeaking` (run by `kit/tools/check.sh`) | |
+| `src/test_stock_mode.js` | Stock mode: setup fields, env vs option, no activity signals, no engine notes, app note sent, deaf/mute walls; default setup unchanged (run by `kit/tools/check.sh`) | |
 | `src/test_tunnel.js` | Named, quick, and fallback tunnel start with a fake spawn (run by `kit/tools/check.sh`) | |
