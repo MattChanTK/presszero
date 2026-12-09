@@ -15,6 +15,15 @@ import {
 
 const BUILTIN_TOOL_NAMES = ['send_dtmf', 'set_speaker_name', 'ack', 'set_phase', 'end_call'];
 const COUNTER_EMIT_MS = 1000;
+// A clear keeps AI words whose audio started by now + this. Gemini sends a transcript delta just after
+// its audio chunk (about 40 ms), so a word already playing would else look queued and be dropped.
+const CUT_TOLERANCE_MS = 40;
+
+/** Play length of a base64 mu-law 8 kHz payload: 8 bytes per ms. */
+const mulawB64Ms = (b64) => {
+  const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return (Math.floor((b64.length * 3) / 4) - pad) / 8;
+};
 export const DEFER_MAX_MS = 120000;
 
 const GEMINI_LIVE_WS_URL =
@@ -639,9 +648,13 @@ export function createGeminiSession({
 
   const lineOpen = () => Boolean(streamSid) && transportSocketOpen() && Boolean(transportHooks.sendAudio);
 
+  // Playhead: when the audio already sent to the line ends (now() clock). The line plays its queue in
+  // order, so audio past now() is still queued and a clear drops it. Every send counts (AI, DTMF, app).
+  let playheadEndMs = 0;
   const emitAudio = (payload) => {
     if (!payload || !lineOpen()) return;
     transportHooks.sendAudio(payload);
+    playheadEndMs = Math.max(now(), playheadEndMs) + mulawB64Ms(payload);
   };
 
   const emitClear = () => {
@@ -774,6 +787,11 @@ export function createGeminiSession({
   let currentTurnMuted = false;
   let currentTurnFloorMuted = false;
   let currentOtherSpeakerName = null;
+  // Heard words: each AI transcript delta with its play position, so a clear keeps only what played.
+  let currentAiDeltas = [];
+  let currentTurnCut = false;
+  // Last AI row already in the record, while its audio may still be queued (a later clear trims it).
+  let lastAiFlush = null;
 
   const stats = (callRecord.stats = callRecord.stats || {
     mediaFramesIn: 0,
@@ -881,14 +899,17 @@ export function createGeminiSession({
           live.noteUnheardTurn();
         }
       } else {
+        const cutOff = currentSpeaker === 'ai' && currentTurnCut;
         const entry = {
           time: now,
           speaker: currentSpeaker,
           ...(currentSpeaker === 'them' && currentOtherSpeakerName ? { speakerName: currentOtherSpeakerName } : {}),
           text,
+          ...(cutOff ? { cutOff: true } : {}),
         };
         callRecord.transcript.push(entry);
-        emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false });
+        emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false, ...(cutOff ? { cutOff: true } : {}) });
+        if (currentSpeaker === 'ai') lastAiFlush = { entry, deltas: currentAiDeltas };
         // Liveness owns hidden notes: it decides when a phase ask may go out (2026-12-03 20:31 call).
         live.onTranscriptTurn(entry.speaker, entry.text);
         const label =
@@ -912,7 +933,80 @@ export function createGeminiSession({
     currentText = '';
     currentTurnMuted = false;
     currentTurnFloorMuted = false;
+    currentAiDeltas = [];
+    currentTurnCut = false;
     aiTurnInProgress = false;
+  };
+
+  // Words whose audio went out before a clear: deltas are in play order, so keep the prefix that
+  // started playing by `limit`. playAt is where a delta's audio starts on the line.
+  const splitPlayed = (deltas, limit, needVoice = false) => {
+    let keep = 0;
+    while (keep < deltas.length && deltas[keep].playAt <= limit && (!needVoice || deltas[keep].voiced)) keep++;
+    return { kept: deltas.slice(0, keep), dropped: deltas.slice(keep) };
+  };
+  const joinDeltas = (deltas) => deltas.map((d) => d.text).join('');
+
+  // A clear drops queued audio. Trim the AI words that had not played yet: the open turn, and the
+  // last AI row if its audio was still queued. Lengths only in events, never the words.
+  const trimUnplayedAi = () => {
+    const at = now();
+    const queuedUntil = playheadEndMs;
+    playheadEndMs = 0;
+    const limit = at + CUT_TOLERANCE_MS;
+    const time = new Date().toISOString();
+    const droppedMs = Math.max(0, Math.round(queuedUntil - at));
+    const cutEvent = (deltas, kept, dropped) => ({
+      time,
+      type: 'ai_turn_cut',
+      playedMs: Math.max(0, Math.round(at - deltas[0].playAt)),
+      droppedMs,
+      keptChars: joinDeltas(kept).trim().length,
+      droppedChars: joinDeltas(dropped).length,
+    });
+    const unplayedEvent = (deltas) => ({ time, type: 'ai_turn_unplayed', chars: joinDeltas(deltas).trim().length });
+
+    // A row already in the record is trimmed only when queued audio was dropped.
+    if (lastAiFlush && queuedUntil > at) {
+      const { entry, deltas } = lastAiFlush;
+      const { kept, dropped } = splitPlayed(deltas, limit);
+      if (!dropped.length) {
+        lastAiFlush = null;
+      } else {
+        lastAiFlush = null;
+        const keptText = joinDeltas(kept).trim();
+        if (keptText) {
+          entry.text = keptText;
+          entry.cutOff = true;
+          callRecord.events.push(cutEvent(deltas, kept, dropped));
+        } else {
+          const idx = callRecord.transcript.indexOf(entry);
+          if (idx >= 0) callRecord.transcript.splice(idx, 1);
+          callRecord.events.push(unplayedEvent(deltas));
+        }
+        emitEvent({ type: 'transcript_cut', text: keptText, rowTime: entry.time });
+        if (logTranscripts) console.log(`[AI cut] ${keptText || '(none played)'}`);
+        notifyUpdate();
+      }
+    }
+
+    // The open turn also drops words no audio was sent for yet (clear before the turn's audio).
+    if (currentSpeaker === 'ai' && !currentTurnMuted && currentAiDeltas.length) {
+      const { kept, dropped } = splitPlayed(currentAiDeltas, limit, true);
+      if (!dropped.length) return;
+      const keptText = joinDeltas(kept);
+      if (keptText.trim()) {
+        callRecord.events.push(cutEvent(currentAiDeltas, kept, dropped));
+        currentTurnCut = true;
+      } else {
+        callRecord.events.push(unplayedEvent(currentAiDeltas));
+        // rowTime null: the open AI partial, never finalized. The app drops it.
+        emitEvent({ type: 'transcript_cut', text: '', rowTime: null });
+      }
+      currentAiDeltas = kept;
+      currentText = keptText;
+      notifyUpdate();
+    }
   };
 
   const noteCallerInput = (atMs) => {
@@ -972,6 +1066,11 @@ export function createGeminiSession({
     }
     currentSpeaker = speaker;
     currentText += delta;
+    if (speaker === 'ai') {
+      // Voiced: AI audio already queued (the delta may trail its own chunk), or AI audio sent after it.
+      const at = now();
+      currentAiDeltas.push({ text: delta, playAt: Math.max(at, playheadEndMs), voiced: playheadEndMs > at });
+    }
     if (muted) currentTurnMuted = true;
     // A muted AI turn (starts with [..], (..), {..} or <..>) is never heard and never finalized:
     // showing its partial text would flash "<no speech>" on screen and then remove it.
@@ -1423,6 +1522,7 @@ export function createGeminiSession({
   // Caller media alone does not clear. Hangup waits for the goodbye to play.
   const sendTwilioClear = () => {
     if (!streamSid) return;
+    trimUnplayedAi();
     invalidatePlaybackMarks();
     emitClear();
   };
@@ -2446,6 +2546,7 @@ export function createGeminiSession({
               outboundRms = computePcm16Rms(rawPcm);
               outboundRmsAt = now();
               emitAudio(mulawB64);
+              for (const d of currentAiDeltas) d.voiced = true;
               const botFirstMs = now();
               lastBotAudioAtMs = botFirstMs;
               cancelGreet();

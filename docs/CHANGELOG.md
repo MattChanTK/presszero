@@ -2,6 +2,13 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-09 AI transcript keeps only words that played (cut off)
+- Bug: AI rows were the text Gemini generated, not what the line heard. Real case: full "The card is under Matthew Chan..." in the record, then `interrupted` cleared Twilio's queue; the line only heard "The card...".
+- `gemini_bridge.js`: playhead in `emitAudio` (mu-law 8 bytes/ms); each AI transcript delta tagged with its play position. Any `sendTwilioClear` trims to deltas that started playing by now + `CUT_TOLERANCE_MS` (40 ms, Gemini's transcript trails its chunk). Row `cutOff: true`, final transcript event `cutOff: true`, `ai_turn_cut` (lengths only). Nothing played: no row, `ai_turn_unplayed`, `transcript_cut` `{ text:'', rowTime:null }`. Row already final with audio still queued: patched in place, `transcript_cut` `{ text, rowTime }`.
+- Decision: trim the last flushed AI row too (clear after turnComplete is common: barge-in on a finished turn still queued). Liveness keeps the full text it already saw. Muted, stage-direction and stock-mode paths otherwise unchanged.
+- Playhead is a send-side estimate (no Twilio jitter); marks would be exact but cost a round trip per chunk.
+- Tests: `test_gemini_bridge.js` (played turn unchanged; interrupt mid-turn trims; clear before audio: no row; `send_dtmf` clear; final row patched).
+
 ## 2026-12-08 Stock mode: A/B test switch, Gemini drives (E0)
 - Why: the bug hunt asks whether the engine's own turn control causes the talk-over, early key presses and silences: local VAD `activityStart`/`activityEnd` (400 ms end silence, 4 s transcript watchdog, 6 s cap) and hidden notes (greet kick, first-turn backstop, liveness probes, check-ins, phase ask, unheard notes, reply-now, sorry-go-ahead). Stock mode lets the same app compare "we control Gemini" (default) with "Gemini drives".
 - `gemini_bridge.js`: `stockMode` option, else `PRESSZERO_STOCK_MODE=1`. Off by default; default setup is byte-identical (tested). On: `automaticActivityDetection.disabled: false` (optional `stockVad` or `PRESSZERO_STOCK_*` tuning, else API defaults), no engine activity signals, no local barge-in, only `serverContent.interrupted` clears. Every engine note logs `would_send` (kind only) and is not sent; liveness does not tick (no probe, check-in, reconnect or hangup of its own). App notes, tools, deaf/mute, goodbye hangup and socket reconnects unchanged. Deafen sends `audioStreamEnd`. Event `stock_mode`; `state` carries `stockMode: true`.

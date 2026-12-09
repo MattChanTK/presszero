@@ -2650,4 +2650,102 @@ for (const direction of ['<no speech>', '{pause}']) {
   twilioWs.emit('close');
 }
 
+// Heard words: a clear keeps only AI words whose audio went out (cut off). Fake clock; 100 ms chunks.
+{
+  const st = { t: 0 };
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const events = [];
+  const callRecord = { callId: 'cut', callSid: 'CA_CUT', goal: 'Ask about a card', context: '', callerName: 'Alex', transcript: [], events: [], errors: [] };
+  const s = createGeminiSession({
+    callRecord, apiKey: 'test-key', model: DEFAULT_GEMINI_LIVE_MODEL, voice: 'Charon', speakFirstDelayMs: 60000,
+    firstTurnBackstopMs: 0, now: () => st.t, onEvent: (e) => events.push(e),
+    createWebSocket: () => { const ws = new MockWebSocket('wss://gemini.test'); sockets.push(ws); return ws; },
+  });
+  s.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_CUT', callSid: 'CA_CUT' } });
+  const ws = sockets[0];
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  const chunk = Buffer.alloc(4800).toString('base64'); // 2400 samples at 24 kHz = 100 ms
+  const audio = () => ws.receive({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: chunk } }] } } });
+  const say = (text) => ws.receive({ serverContent: { outputTranscription: { text } } });
+  const aiRows = () => callRecord.transcript.filter((r) => r.speaker === 'ai');
+  const finals = () => events.filter((e) => e.type === 'transcript' && e.speaker === 'ai' && e.partial === false);
+  const cuts = () => callRecord.events.filter((e) => e.type === 'ai_turn_cut');
+  const unplayed = () => callRecord.events.filter((e) => e.type === 'ai_turn_unplayed');
+  const clears = () => twilioWs.sent.filter((m) => m.event === 'clear').length;
+
+  // Fully played turn: a later clear changes nothing.
+  st.t = 1000;
+  say('Hello there.');
+  audio();
+  ws.receive({ serverContent: { turnComplete: true } });
+  st.t = 2000;
+  ws.receive({ serverContent: { interrupted: true } });
+  assert.equal(clears(), 1);
+  assert.deepEqual(aiRows().map((r) => r.text), ['Hello there.']);
+  assert.equal(aiRows()[0].cutOff, undefined, 'played turn is not cut off');
+  assert.equal(finals()[0].cutOff, undefined);
+  assert.equal(cuts().length + unplayed().length, 0);
+  assert.equal(events.some((e) => e.type === 'transcript_cut'), false);
+
+  // Interrupted mid-turn: keep the words whose audio started; the queued rest is dropped.
+  st.t = 3000;
+  say('The card ');
+  audio(); // plays 3000-3100
+  say('is under Matthew Chan.'); // plays from 3100
+  audio(); // queued to 3200
+  st.t = 3050;
+  ws.receive({ serverContent: { interrupted: true } });
+  assert.equal(aiRows().at(-1).text, 'The card');
+  assert.equal(aiRows().at(-1).cutOff, true);
+  assert.deepEqual(finals().at(-1), { type: 'transcript', speaker: 'ai', text: 'The card', partial: false, cutOff: true });
+  assert.deepEqual(
+    { ...cuts().at(-1), time: undefined },
+    { time: undefined, type: 'ai_turn_cut', playedMs: 50, droppedMs: 150, keptChars: 8, droppedChars: 22 }
+  );
+  assert.doesNotMatch(JSON.stringify(callRecord.events), /Matthew|card/, 'events carry lengths, never words');
+
+  // Clear before any of the turn's audio: no row, ai_turn_unplayed, open partial dropped.
+  st.t = 5000;
+  const rowsBefore = aiRows().length;
+  say('Sure, one moment.');
+  ws.receive({ serverContent: { interrupted: true } });
+  assert.equal(aiRows().length, rowsBefore, 'unplayed turn leaves no row');
+  assert.equal(unplayed().at(-1).chars, 17);
+  assert.deepEqual(events.filter((e) => e.type === 'transcript_cut').at(-1), { type: 'transcript_cut', text: '', rowTime: null });
+
+  // send_dtmf clear mid-turn trims the same way; the row is cut off at turnComplete.
+  st.t = 6000;
+  say('Pressing one ');
+  audio(); // 6000-6100
+  say('now, and then I will wait.');
+  audio();
+  st.t = 6020;
+  ws.receive({ toolCall: { functionCalls: [{ id: 'd1', name: 'send_dtmf', args: { digits: '1' } }] } });
+  ws.receive({ serverContent: { turnComplete: true } });
+  assert.equal(aiRows().at(-1).text, 'Pressing one');
+  assert.equal(aiRows().at(-1).cutOff, true);
+  assert.equal(cuts().at(-1).keptChars, 12);
+
+  // Row already final, audio still queued, then a clear: patch the row in place, emit transcript_cut.
+  st.t = 8000;
+  say('Your balance ');
+  audio(); // 8000-8100
+  say('is four hundred dollars.');
+  audio(); // to 8200
+  ws.receive({ serverContent: { turnComplete: true } });
+  const row = aiRows().at(-1);
+  assert.equal(row.text, 'Your balance is four hundred dollars.');
+  st.t = 8050;
+  ws.receive({ serverContent: { interrupted: true } });
+  assert.equal(row.text, 'Your balance');
+  assert.equal(row.cutOff, true);
+  assert.deepEqual(events.filter((e) => e.type === 'transcript_cut').at(-1), { type: 'transcript_cut', text: 'Your balance', rowTime: row.time });
+  assert.equal(cuts().at(-1).droppedMs, 150);
+  twilioWs.emit('close');
+}
+
 console.log('All Gemini bridge tests passed!');
