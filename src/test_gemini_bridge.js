@@ -2704,7 +2704,7 @@ for (const direction of ['<no speech>', '{pause}']) {
   st.t = 3000;
   say('The card ');
   audio(); // 3000-3100
-  say('is under Matthew Chan.');
+  say('is under Alex Sample.');
   audio(); // queued to 3200
   st.t = 3050;
   ws.receive({ serverContent: { interrupted: true } });
@@ -2713,9 +2713,9 @@ for (const direction of ['<no speech>', '{pause}']) {
   assert.deepEqual({ ...finals().at(-1), startedAt: undefined }, { type: 'transcript', speaker: 'ai', text: 'The card', partial: false, cutOff: true, startedAt: undefined });
   assert.deepEqual(
     { ...cuts().at(-1), time: undefined },
-    { time: undefined, type: 'ai_turn_cut', playedMs: 50, droppedMs: 150, keptChars: 8, droppedChars: 23 }
+    { time: undefined, type: 'ai_turn_cut', playedMs: 50, droppedMs: 150, keptChars: 8, droppedChars: 22 }
   );
-  assert.doesNotMatch(JSON.stringify(callRecord.events), /Matthew|card/, 'events carry lengths, never words');
+  assert.doesNotMatch(JSON.stringify(callRecord.events), /Alex|Sample|card/, 'events carry lengths, never words');
 
   // Two lines pending; a clear cuts the playing one and the never-started one leaves no row, empty final.
   st.t = 5000;
@@ -2784,6 +2784,33 @@ for (const direction of ['<no speech>', '{pause}']) {
   ws.receive({ serverContent: { interrupted: true } });
   assert.deepEqual([aiRows().at(-1).text, aiRows().at(-1).cutOff], ['Okay, goodbye.', true]);
   assert.equal(callRecord.events.some((e) => e.type === 'farewell_hangup_scheduled'), false, 'cut goodbye: no hangup');
+
+  // Audio before the AI's first words while a caller row is open keeps its place in the line (Staff review).
+  st.t = 11300;
+  ws.receive({ serverContent: { inputTranscription: { text: 'Can you check the card please?' } } });
+  audio(); audio(); audio(); // 11300-11600, before the words
+  say('Sure, the card is under Alex Sample.');
+  audio(); audio(); // to 11800
+  st.t = 11550;
+  ws.receive({ serverContent: { interrupted: true } });
+  const early = aiRows().at(-1);
+  assert.equal(early.cutOff, true);
+  assert.ok(early.text.startsWith('Sure, the card') && early.text.length < 'Sure, the card is under Alex Sample.'.length, `about half kept: ${early.text}`);
+  assert.equal(cuts().at(-1).playedMs, 250);
+  const rowsNow = callRecord.transcript.filter((r) => r.speaker !== 'system');
+  assert.deepEqual(rowsNow.slice(-2).map((r) => r.speaker), ['them', 'ai'], 'AI row after the caller row');
+
+  // A goodbye the caller talks over with no clear does not hang up once heard (Staff review).
+  st.t = 11850;
+  say('Alright, goodbye!');
+  audio(); // 11850-11950
+  done();
+  st.t = 11900;
+  ws.receive({ serverContent: { inputTranscription: { text: 'Wait, one more thing.' } } });
+  st.t = 11960;
+  await sleep(400); // real time past the earlier row's start offset (row times use the real clock)
+  assert.ok(aiRows().some((r) => r.text === 'Alright, goodbye!' && !r.cutOff), 'talked-over goodbye is still heard');
+  assert.equal(callRecord.events.some((e) => e.type === 'farewell_hangup_scheduled'), false, 'talked-over goodbye: no hangup');
 
   // Goodbye: the farewell hangup is scheduled when the line is heard, then waits for the mark.
   st.t = 12000;

@@ -854,6 +854,7 @@ export function createGeminiSession({
   };
 
   const flushTurn = () => {
+    const flushed = currentSpeaker;
     if (currentSpeaker && currentText.trim()) {
       const now = new Date().toISOString();
       const text = currentText.trim();
@@ -909,13 +910,14 @@ export function createGeminiSession({
     currentText = '';
     currentTurnMuted = false;
     currentTurnFloorMuted = false;
-    currentAiSegs = [];
+    // A caller row is no AI line boundary: audio that came before the AI's first words stays with its line.
+    if (flushed !== 'them') currentAiSegs = [];
     currentAiTime = null;
     aiTurnInProgress = false;
   };
 
   // The record row and its final event. AI rows go in by start time: a caller row may already be in.
-  const writeRow = (entry) => {
+  const writeRow = (entry, { talkedOver = false } = {}) => {
     const rows = callRecord.transcript;
     let i = rows.length;
     while (i > 0 && rows[i - 1].time > entry.time) i--;
@@ -930,7 +932,7 @@ export function createGeminiSession({
     notifyUpdate();
     // Heard goodbye: the hangup mark then covers an empty queue, so it fires after the pad. A cut
     // goodbye was talked over: the caller wants more, so no hangup.
-    if (entry.speaker === 'ai' && !entry.cutOff && !hangupPending && isFarewellText(entry.text)) {
+    if (entry.speaker === 'ai' && !entry.cutOff && !talkedOver && !hangupPending && isFarewellText(entry.text)) {
       scheduleHangup({ reason: 'ai_goodbye', summary: callRecord.summary || '', source: 'farewell_fallback' });
     }
   };
@@ -942,8 +944,8 @@ export function createGeminiSession({
     if (heardTimer) clearTimeout(heardTimer);
     heardTimer = null;
     while (pendingAi.length && lineEnd(pendingAi[0]) <= now()) {
-      const { text, time } = pendingAi.shift();
-      writeRow({ time, speaker: 'ai', text });
+      const { text, time, talkedOver } = pendingAi.shift();
+      writeRow({ time, speaker: 'ai', text }, { talkedOver });
     }
     if (pendingAi.length) heardTimer = armTimer(drainHeard, Math.max(1, Math.ceil(lineEnd(pendingAi[0]) - now())));
   }
@@ -2486,6 +2488,8 @@ export function createGeminiSession({
             cancelHangup('user_spoke');
           }
           appendTranscript('them', sc.inputTranscription.text);
+          // Caller words while an AI line still plays (no clear): a goodbye talked over does not hang up.
+          if (themKind !== 'silence') for (const line of pendingAi) line.talkedOver = true;
           live.onCallerKind(themKind == null ? 'speech' : themKind);
           if (themKind == null) {
             noteCallerInput(now());
@@ -2562,6 +2566,9 @@ export function createGeminiSession({
           // A turn with no audio is a silent turn: the log shows when the model chose not to speak.
           callRecord.events.push({ time: new Date().toISOString(), type: 'model_turn', spoken });
           flushTurn();
+          // Turn over: segments with no words (audio only) belong to no line.
+          currentAiSegs = [];
+          currentAiTime = null;
           modelAudioThisTurn = false;
           dropAiAudio = false;
           if (hangupPending && (hangupCloseAudioAfterTurn || (hangupAwaitingGoodbye && spoken))) {

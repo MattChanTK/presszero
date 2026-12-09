@@ -3,7 +3,7 @@
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
 ## 2026-12-09 AI transcript keeps only words that played (heard / cut off)
-- Bug: AI rows were the text Gemini generated, not what the line heard. Real case: full "The card is under Matthew Chan..." in the record, then `interrupted` cleared Twilio's queue; the line only heard "The card...".
+- Bug: AI rows were the text Gemini generated, not what the line heard. Real case: full "The card is under Alex Sample..." in the record, then `interrupted` cleared Twilio's queue; the line only heard "The card...".
 - `gemini_bridge.js`: each AI line is speaking (no row) -> heard (audio played: row written) or cut (clear first: played part only, `cutOff: true`; nothing played: no row, empty final). Rows are never edited after they are written (no patch event). Ended lines wait in `pendingAi`; caller rows do not wait; AI row `time` = audio start. Playhead in `emitAudio` (mu-law 8 bytes/ms); kept share = played audio / sent audio, rounded out to the word being spoken. Events `ai_turn_cut`, `ai_turn_unplayed` (lengths only).
 - Decision: heard = playhead timer, not Twilio marks: one clock with the cut math, works on every transport (local room). Send-side estimate, no jitter. Farewell fallback, liveness and logs run when the row is written; farewell hangup then marks an empty queue. A cut goodbye does not hang up (old flow: `interrupted` cancelled it).
 - Tests: `test_gemini_bridge.js` (row only after audio end; cut mid-line; never-started line: no row, empty final; two cuts; caller row not blocked; `send_dtmf`; goodbye hangup), `test_bridge_events.js` waits for heard.
