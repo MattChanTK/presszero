@@ -375,9 +375,13 @@ function assertToolWording(toolWording) {
       throw new TypeError(`toolWording.${name}.description must be a non-empty string`);
     }
     if (wording.parameters !== undefined) {
-      const properties = wording.parameters?.properties || {};
+      const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+      if (!isObject(wording.parameters) || !isObject(wording.parameters.properties)) {
+        throw new TypeError(`toolWording.${name}.parameters must be an object with an object "properties"`);
+      }
+      const { properties } = wording.parameters;
       for (const param of BUILTIN_TOOL_REQUIRED_PARAMS[name]) {
-        if (!properties[param]) throw new Error(`toolWording.${name}.parameters must keep "${param}"`);
+        if (!isObject(properties[param])) throw new Error(`toolWording.${name}.parameters must keep "${param}"`);
       }
     }
   }

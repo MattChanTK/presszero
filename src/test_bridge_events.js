@@ -432,6 +432,9 @@ for (const [toolWording, error] of [
   [{ hang_up: { description: 'x' } }, /names no built-in tool: hang_up/],
   [{ send_dtmf: { parameters: { type: 'OBJECT', properties: {} } } }, /must keep "digits"/],
   [{ end_call: { description: '  ' } }, /non-empty string/],
+  [{ end_call: { parameters: 'nope' } }, /must be an object/],
+  [{ end_call: { parameters: null } }, /must be an object/],
+  [{ send_dtmf: { parameters: { type: 'OBJECT', properties: { digits: 'yes' } } } }, /must keep "digits"/],
 ]) {
   assert.throws(
     () =>
