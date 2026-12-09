@@ -2694,7 +2694,7 @@ for (const direction of ['<no speech>', '{pause}']) {
   await sleep(220);
   assert.deepEqual(aiRows().map((r) => [r.text, r.cutOff]), [['Hello there.', undefined]]);
   assert.equal(typeof finals().at(-1).startedAt, 'string', 'AI final carries its start time');
-  assert.deepEqual({ ...finals().at(-1), startedAt: undefined }, { type: 'transcript', speaker: 'ai', text: 'Hello there.', partial: false, startedAt: undefined });
+  assert.deepEqual({ ...finals().at(-1), startedAt: undefined }, { type: 'transcript', speaker: 'ai', text: 'Hello there.', partial: false, startedAt: undefined, line: 1 });
   st.t = 2000;
   ws.receive({ serverContent: { interrupted: true } });
   assert.equal(aiRows().length, 1, 'a clear after the line played changes nothing');
@@ -2710,7 +2710,7 @@ for (const direction of ['<no speech>', '{pause}']) {
   ws.receive({ serverContent: { interrupted: true } });
   assert.equal(aiRows().at(-1).text, 'The card');
   assert.equal(aiRows().at(-1).cutOff, true);
-  assert.deepEqual({ ...finals().at(-1), startedAt: undefined }, { type: 'transcript', speaker: 'ai', text: 'The card', partial: false, cutOff: true, startedAt: undefined });
+  assert.deepEqual({ ...finals().at(-1), startedAt: undefined, line: undefined }, { type: 'transcript', speaker: 'ai', text: 'The card', partial: false, cutOff: true, startedAt: undefined, line: undefined });
   assert.deepEqual(
     { ...cuts().at(-1), time: undefined },
     { time: undefined, type: 'ai_turn_cut', playedMs: 50, droppedMs: 150, keptChars: 8, droppedChars: 22 }
@@ -2730,7 +2730,7 @@ for (const direction of ['<no speech>', '{pause}']) {
   ws.receive({ serverContent: { interrupted: true } });
   assert.deepEqual(aiRows().slice(rowsBefore).map((r) => [r.text, r.cutOff]), [['First sentence', true]]);
   assert.equal(unplayed().at(-1).chars, 21);
-  assert.deepEqual(finals().at(-1), { type: 'transcript', speaker: 'ai', text: '', partial: false });
+  assert.deepEqual({ ...finals().at(-1), line: undefined }, { type: 'transcript', speaker: 'ai', text: '', partial: false, line: undefined });
 
   // Two cuts in a row keep both rows (rows are never edited once written).
   st.t = 6000;
@@ -2827,6 +2827,81 @@ for (const direction of ['<no speech>', '{pause}']) {
   twilioWs.receive({ event: 'mark', streamSid: 'MZ_CUT', mark: { name: mark.mark.name } });
   await sleep(40);
   assert.equal(hangups, 1);
+  twilioWs.emit('close');
+}
+
+// AI line numbers: every AI transcript event carries `line`, so the app keeps one live row per line,
+// even with two lines speaking at once. Partials, heard/cut finals and the empty final carry it.
+{
+  const st = { t: 0 };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const twilioWs = new MockWebSocket('wss://twilio.test/stream');
+  twilioWs.readyState = WebSocket.OPEN;
+  const sockets = [];
+  const events = [];
+  const callRecord = { callId: 'lines', callSid: 'CA_LINES', goal: 'Ask about a card', context: '', callerName: 'Alex Sample', transcript: [], events: [], errors: [] };
+  const s = createGeminiSession({
+    callRecord, apiKey: 'test-key', model: DEFAULT_GEMINI_LIVE_MODEL, voice: 'Charon', speakFirstDelayMs: 60000,
+    firstTurnBackstopMs: 0, hangupAudioIdleMs: 0, now: () => st.t, onEvent: (e) => events.push(e),
+    createWebSocket: () => { const ws = new MockWebSocket('wss://gemini.test'); sockets.push(ws); return ws; },
+  });
+  s.attachTwilio(twilioWs);
+  twilioWs.receive({ event: 'start', start: { streamSid: 'MZ_LINES', callSid: 'CA_LINES' } });
+  const ws = sockets[0];
+  ws.open();
+  ws.receive({ setupComplete: {} });
+  const chunk = Buffer.alloc(4800).toString('base64'); // 100 ms
+  const audio = () => ws.receive({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: chunk } }] } } });
+  const say = (text) => ws.receive({ serverContent: { outputTranscription: { text } } });
+  const done = () => ws.receive({ serverContent: { turnComplete: true } });
+  const ai = () => events.filter((e) => e.type === 'transcript' && e.speaker === 'ai');
+  const since = (n) => ai().slice(n).map((e) => [e.partial, e.text, e.line]);
+
+  // Line 1 still playing (pending) while line 2 speaks: different numbers; each final carries its own.
+  st.t = 1000;
+  say('First line ');
+  say('here.');
+  audio(); audio(); audio(); // 1000-1300
+  done();
+  say('Second line.');
+  audio(); // queued 1300-1400
+  assert.deepEqual(since(0), [[true, 'First line ', 1], [true, 'here.', 1], [true, 'Second line.', 2]]);
+  done();
+  st.t = 1400;
+  await sleep(400); // heard timer was armed for 300 ms real time
+  assert.deepEqual(since(3), [[false, 'First line here.', 1], [false, 'Second line.', 2]]);
+
+  // Cut: the playing line's cut final and the never-started line's empty final keep their numbers.
+  const n = ai().length;
+  st.t = 2000;
+  say('Third line goes on.');
+  audio(); audio(); // 2000-2200
+  done();
+  say('Fourth.');
+  audio(); // queued 2200-2300
+  done();
+  st.t = 2100;
+  ws.receive({ serverContent: { interrupted: true } });
+  assert.deepEqual(since(n).filter((e) => !e[0]), [[false, 'Third line', 3], [false, '', 4]]);
+
+  // A cut open line that goes on after send_dtmf: later words are a new line with a new number.
+  const m = ai().length;
+  st.t = 3000;
+  say('Pressing one ');
+  audio(); // 3000-3100
+  say('now, then wait.');
+  audio();
+  st.t = 3020;
+  ws.receive({ toolCall: { functionCalls: [{ id: 'd1', name: 'send_dtmf', args: { digits: '1' } }] } });
+  say('Waiting now.');
+  audio();
+  done();
+  st.t = 4000;
+  await sleep(700); // heard timer waits for the DTMF tones queued ahead of the line
+  const after = since(m);
+  assert.deepEqual(after.filter((e) => e[0]).map((e) => e[2]), [5, 5, 6], 'partials: line 5, then 6 after the cut');
+  assert.deepEqual(after.filter((e) => !e[0]), [[false, 'Pressing', 5], [false, 'Waiting now.', 6]]);
+  assert.equal(callRecord.transcript.some((r) => 'line' in r), false, 'line is an event field, not a record field');
   twilioWs.emit('close');
 }
 

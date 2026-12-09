@@ -2,6 +2,11 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-09 AI line numbers on transcript events
+- Why: with heard/cut, AI finals come late, so a second AI line (or a caller partial) can start while line 1 is still playing. The app kept one live AI row and mixed them up (Staff probe on presszero-app).
+- `gemini_bridge.js`: every AI transcript event (partials, heard/cut final, empty final) carries `line` (int per session, +1 per new AI line). A cut open line that goes on after `send_dtmf` gets a new number. Event field only; record rows unchanged.
+- Tests: `test_gemini_bridge.js` (two lines overlapping: different numbers on partials, each final its own; cut final and empty final keep theirs; new number after `send_dtmf`).
+
 ## 2026-12-09 AI transcript keeps only words that played (heard / cut off)
 - Bug: AI rows were the text Gemini generated, not what the line heard. Real case: full "The card is under Alex Sample..." in the record, then `interrupted` cleared Twilio's queue; the line only heard "The card...".
 - `gemini_bridge.js`: each AI line is speaking (no row) -> heard (audio played: row written) or cut (clear first: played part only, `cutOff: true`; nothing played: no row, empty final). Rows are never edited after they are written (no patch event). Ended lines wait in `pendingAi`; caller rows do not wait; AI row `time` = audio start. Playhead in `emitAudio` (mu-law 8 bytes/ms); kept share = played audio / sent audio, rounded out to the word being spoken. Events `ai_turn_cut`, `ai_turn_unplayed` (lengths only).
