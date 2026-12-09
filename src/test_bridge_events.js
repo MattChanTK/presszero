@@ -1068,6 +1068,8 @@ for (const [label, options, asks] of [
     },
   });
   ws.receive({ serverContent: { turnComplete: true } });
+  t += 100; // its 20 ms of audio has played: heard
+  await new Promise((resolve) => setTimeout(resolve, 40));
   assert.ok(lineAudio.length > lineBefore, 'speaking again: audio plays');
   assert.ok(callRecord.transcript.some((row) => row.speaker === 'ai' && row.text === 'Back now.'));
   assert.deepEqual(

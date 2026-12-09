@@ -15,6 +15,12 @@ import {
 
 const BUILTIN_TOOL_NAMES = ['send_dtmf', 'set_speaker_name', 'ack', 'set_phase', 'end_call'];
 const COUNTER_EMIT_MS = 1000;
+
+/** Play length of a base64 mu-law 8 kHz payload: 8 bytes per ms. */
+const mulawB64Ms = (b64) => {
+  const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return (Math.floor((b64.length * 3) / 4) - pad) / 8;
+};
 export const DEFER_MAX_MS = 120000;
 
 const GEMINI_LIVE_WS_URL =
@@ -639,9 +645,13 @@ export function createGeminiSession({
 
   const lineOpen = () => Boolean(streamSid) && transportSocketOpen() && Boolean(transportHooks.sendAudio);
 
+  // Playhead: when the audio already sent to the line ends (now() clock). The line plays its queue in
+  // order, so audio past now() is still queued and a clear drops it. Every send counts (AI, DTMF, app).
+  let playheadEndMs = 0;
   const emitAudio = (payload) => {
     if (!payload || !lineOpen()) return;
     transportHooks.sendAudio(payload);
+    playheadEndMs = Math.max(now(), playheadEndMs) + mulawB64Ms(payload);
   };
 
   const emitClear = () => {
@@ -774,6 +784,14 @@ export function createGeminiSession({
   let currentTurnMuted = false;
   let currentTurnFloorMuted = false;
   let currentOtherSpeakerName = null;
+  // AI line states: speaking (generated or queued, no row) -> heard (its audio played: row written)
+  // or cut (a clear came first: row of the played part, cutOff; nothing played, no row). A row is never
+  // edited once written. Open line's audio on the line ({start, end}) and its start time (row time):
+  let currentAiSegs = [];
+  let currentAiTime = null;
+  // Ended AI lines whose audio is still queued, in order: { text, segs, time }. Caller rows never wait.
+  let pendingAi = [];
+  let heardTimer = null;
 
   const stats = (callRecord.stats = callRecord.stats || {
     mediaFramesIn: 0,
@@ -836,6 +854,7 @@ export function createGeminiSession({
   };
 
   const flushTurn = () => {
+    const flushed = currentSpeaker;
     if (currentSpeaker && currentText.trim()) {
       const now = new Date().toISOString();
       const text = currentText.trim();
@@ -880,39 +899,102 @@ export function createGeminiSession({
           callRecord.events.push({ time: now, type: 'stage_direction_dropped', chars: text.length });
           live.noteUnheardTurn();
         }
+      } else if (currentSpeaker === 'ai') {
+        pendingAi.push({ text, segs: currentAiSegs, time: currentAiTime || now });
+        drainHeard();
       } else {
-        const entry = {
-          time: now,
-          speaker: currentSpeaker,
-          ...(currentSpeaker === 'them' && currentOtherSpeakerName ? { speakerName: currentOtherSpeakerName } : {}),
-          text,
-        };
-        callRecord.transcript.push(entry);
-        emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false });
-        // Liveness owns hidden notes: it decides when a phase ask may go out (2026-12-03 20:31 call).
-        live.onTranscriptTurn(entry.speaker, entry.text);
-        const label =
-          currentSpeaker === 'ai'
-            ? 'AI'
-            : currentOtherSpeakerName
-              ? `THEM (${currentOtherSpeakerName})`
-              : 'THEM';
-        if (logTranscripts) console.log(`[${label}] ${entry.text}`);
-        notifyUpdate();
-        if (currentSpeaker === 'ai' && !hangupPending && isFarewellText(entry.text)) {
-          scheduleHangup({
-            reason: 'ai_goodbye',
-            summary: callRecord.summary || '',
-            source: 'farewell_fallback',
-          });
-        }
+        writeRow({ time: now, speaker: currentSpeaker, ...(currentOtherSpeakerName ? { speakerName: currentOtherSpeakerName } : {}), text });
       }
     }
     currentSpeaker = null;
     currentText = '';
     currentTurnMuted = false;
     currentTurnFloorMuted = false;
+    // A caller row is no AI line boundary: audio that came before the AI's first words stays with its line.
+    if (flushed !== 'them') currentAiSegs = [];
+    currentAiTime = null;
     aiTurnInProgress = false;
+  };
+
+  // The record row and its final event. AI rows go in by start time: a caller row may already be in.
+  const writeRow = (entry, { talkedOver = false } = {}) => {
+    const rows = callRecord.transcript;
+    let i = rows.length;
+    while (i > 0 && rows[i - 1].time > entry.time) i--;
+    rows.splice(i, 0, entry);
+    // startedAt (AI): when the line's audio began. The final comes when it was heard, so the app keeps
+    // the row at its start, before caller rows that came during playback.
+    emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false, ...(entry.cutOff ? { cutOff: true } : {}), ...(entry.speaker === 'ai' ? { startedAt: entry.time } : {}) });
+    // Liveness owns hidden notes: it decides when a phase ask may go out (2026-12-03 20:31 call).
+    live.onTranscriptTurn(entry.speaker, entry.text);
+    const label = entry.speaker === 'ai' ? 'AI' : entry.speakerName ? `THEM (${entry.speakerName})` : 'THEM';
+    if (logTranscripts) console.log(`[${label}]${entry.cutOff ? ' (cut off)' : ''} ${entry.text}`);
+    notifyUpdate();
+    // Heard goodbye: the hangup mark then covers an empty queue, so it fires after the pad. A cut
+    // goodbye was talked over: the caller wants more, so no hangup.
+    if (entry.speaker === 'ai' && !entry.cutOff && !talkedOver && !hangupPending && isFarewellText(entry.text)) {
+      scheduleHangup({ reason: 'ai_goodbye', summary: callRecord.summary || '', source: 'farewell_fallback' });
+    }
+  };
+
+  // Heard = the line's audio end (playhead clock) has passed. A timer, not Twilio marks: one clock with
+  // splitPlayed, and it works on every transport (local room has no marks). No audio sent: heard at once.
+  const lineEnd = (line) => (line.segs.length ? line.segs[line.segs.length - 1].end : 0);
+  function drainHeard() {
+    if (heardTimer) clearTimeout(heardTimer);
+    heardTimer = null;
+    while (pendingAi.length && lineEnd(pendingAi[0]) <= now()) {
+      const { text, time, talkedOver } = pendingAi.shift();
+      writeRow({ time, speaker: 'ai', text }, { talkedOver });
+    }
+    if (pendingAi.length) heardTimer = armTimer(drainHeard, Math.max(1, Math.ceil(lineEnd(pendingAi[0]) - now())));
+  }
+
+  // Words whose audio went out before a clear. Gemini sends audio faster than real time and its words
+  // do not line up with chunks, so the kept share of the text = the played share of the turn's audio,
+  // rounded out to the end of the word being spoken. segs: [{start, end}] of the turn's AI audio on the line.
+  const splitPlayed = (text, segs, at) => {
+    const sentMs = segs.reduce((sum, g) => sum + (g.end - g.start), 0);
+    const playedMs = segs.reduce((sum, g) => sum + Math.max(0, Math.min(g.end, at) - g.start), 0);
+    // No audio, or queued behind earlier audio and not started: nothing heard (no first-word round-out).
+    if (playedMs <= 0) return { kept: '', dropped: text, playedMs: 0 };
+    if (playedMs >= sentMs) return { kept: text, dropped: '', playedMs };
+    const n = Math.round((text.length * playedMs) / sentMs);
+    const space = text.slice(n).search(/\s/);
+    const cut = space < 0 ? text.length : n + space;
+    if (cut >= text.trimEnd().length) return { kept: text, dropped: '', playedMs };
+    return { kept: text.slice(0, cut), dropped: text.slice(cut), playedMs };
+  };
+
+  // A clear drops queued audio: every AI line still speaking (pending, then the open one) is cut now.
+  // Played part: row with cutOff. Nothing played: no row; an empty final drops the live partial.
+  // Lengths only in events, never the words.
+  const trimUnplayedAi = () => {
+    const at = now();
+    const time = new Date().toISOString();
+    const droppedMs = Math.max(0, Math.round(playheadEndMs - at));
+    playheadEndMs = 0;
+    const lines = pendingAi.splice(0);
+    if (currentSpeaker === 'ai' && !currentTurnMuted && currentText.trim()) {
+      // Later words of this turn start a new line from the new playhead.
+      lines.push({ text: currentText.trim(), segs: currentAiSegs, time: currentAiTime || time });
+      currentText = '';
+      currentAiSegs = [];
+      currentAiTime = null;
+    }
+    for (const line of lines) {
+      const { kept, dropped, playedMs } = splitPlayed(line.text, line.segs, at);
+      const keptText = kept.trim();
+      if (!keptText) {
+        callRecord.events.push({ time, type: 'ai_turn_unplayed', chars: dropped.trim().length });
+        emitEvent({ type: 'transcript', speaker: 'ai', text: '', partial: false });
+        notifyUpdate();
+        continue;
+      }
+      if (dropped) callRecord.events.push({ time, type: 'ai_turn_cut', playedMs: Math.round(playedMs), droppedMs, keptChars: keptText.length, droppedChars: dropped.length });
+      writeRow({ time: line.time, speaker: 'ai', text: keptText, ...(dropped ? { cutOff: true } : {}) });
+    }
+    drainHeard();
   };
 
   const noteCallerInput = (atMs) => {
@@ -1423,6 +1505,7 @@ export function createGeminiSession({
   // Caller media alone does not clear. Hangup waits for the goodbye to play.
   const sendTwilioClear = () => {
     if (!streamSid) return;
+    trimUnplayedAi();
     invalidatePlaybackMarks();
     emitClear();
   };
@@ -2020,6 +2103,8 @@ export function createGeminiSession({
     pcmBatch = [];
     pendingPcmFrames = [];
     flushTurn();
+    // The line is gone: audio not yet played was not heard.
+    trimUnplayedAi();
     callRecord.endedAt = new Date().toISOString();
     const active = geminiWs;
     geminiWs = null;
@@ -2403,6 +2488,8 @@ export function createGeminiSession({
             cancelHangup('user_spoke');
           }
           appendTranscript('them', sc.inputTranscription.text);
+          // Caller words while an AI line still plays (no clear): a goodbye talked over does not hang up.
+          if (themKind !== 'silence') for (const line of pendingAi) line.talkedOver = true;
           live.onCallerKind(themKind == null ? 'speech' : themKind);
           if (themKind == null) {
             noteCallerInput(now());
@@ -2445,7 +2532,12 @@ export function createGeminiSession({
               const rawPcm = Buffer.from(part.inlineData.data, 'base64');
               outboundRms = computePcm16Rms(rawPcm);
               outboundRmsAt = now();
+              const segStart = Math.max(now(), playheadEndMs);
               emitAudio(mulawB64);
+              if (playheadEndMs > segStart) {
+                currentAiSegs.push({ start: segStart, end: playheadEndMs });
+                currentAiTime ||= new Date(Date.now() + segStart - now()).toISOString();
+              }
               const botFirstMs = now();
               lastBotAudioAtMs = botFirstMs;
               cancelGreet();
@@ -2474,6 +2566,9 @@ export function createGeminiSession({
           // A turn with no audio is a silent turn: the log shows when the model chose not to speak.
           callRecord.events.push({ time: new Date().toISOString(), type: 'model_turn', spoken });
           flushTurn();
+          // Turn over: segments with no words (audio only) belong to no line.
+          currentAiSegs = [];
+          currentAiTime = null;
           modelAudioThisTurn = false;
           dropAiAudio = false;
           if (hangupPending && (hangupCloseAudioAfterTurn || (hangupAwaitingGoodbye && spoken))) {
