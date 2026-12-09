@@ -908,7 +908,8 @@ export function createGeminiSession({
         };
         callRecord.transcript.push(entry);
         emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false, ...(cutOff ? { cutOff: true } : {}) });
-        if (currentSpeaker === 'ai') lastAiFlush = { entry, segs: currentAiSegs };
+        // A cut-off row has no queued audio left to trim (and its segs cover only later words).
+        if (currentSpeaker === 'ai') lastAiFlush = cutOff ? null : { entry, segs: currentAiSegs };
         // Liveness owns hidden notes: it decides when a phase ask may go out (2026-12-03 20:31 call).
         live.onTranscriptTurn(entry.speaker, entry.text);
         const label =
@@ -945,6 +946,8 @@ export function createGeminiSession({
     const sentMs = segs.reduce((sum, g) => sum + (g.end - g.start), 0);
     const playedMs = segs.reduce((sum, g) => sum + Math.max(0, Math.min(g.end, at) - g.start), 0);
     if (sentMs <= 0) return { kept: '', dropped: text, playedMs: 0 };
+    // Queued behind earlier audio, none of it started: nothing heard (no first-word round-out).
+    if (playedMs <= 0) return { kept: '', dropped: text, playedMs: 0 };
     if (playedMs >= sentMs) return { kept: text, dropped: '', playedMs };
     const n = Math.round((text.length * playedMs) / sentMs);
     const space = text.slice(n).search(/\s/);

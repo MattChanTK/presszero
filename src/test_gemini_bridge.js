@@ -2755,6 +2755,37 @@ for (const direction of ['<no speech>', '{pause}']) {
   ws.receive({ serverContent: { interrupted: true } });
   assert.equal(aiRows().at(-1).text, 'One two three four five');
   assert.equal(aiRows().at(-1).cutOff, true);
+
+  // Two cut-off turns in a row keep both rows (Staff review blocker).
+  st.t = 12000;
+  say('The card ');
+  audio();
+  say('is under Alex Sample.');
+  audio();
+  st.t = 12050;
+  ws.receive({ serverContent: { interrupted: true } });
+  st.t = 13000;
+  say('As I was ');
+  audio();
+  say('saying, the card.');
+  audio();
+  st.t = 13050;
+  ws.receive({ serverContent: { interrupted: true } });
+  assert.deepEqual(aiRows().slice(-2).map((r) => [r.text, r.cutOff]), [['The card', true], ['As I was', true]]);
+
+  // A queued turn that never started leaves no row; the playing turn before it is cut (Staff review).
+  st.t = 15000;
+  say('First sentence goes here.');
+  audio(); audio(); audio(); audio(); // 15000-15400
+  ws.receive({ serverContent: { turnComplete: true } });
+  const rowsBeforeQueued = aiRows().length;
+  say('Second sentence here.');
+  audio(); // queued 15400-15500
+  st.t = 15100;
+  ws.receive({ serverContent: { interrupted: true } });
+  assert.equal(aiRows().length, rowsBeforeQueued, 'queued turn adds no row');
+  assert.equal(aiRows().at(-1).text, 'First sentence');
+  assert.equal(aiRows().at(-1).cutOff, true);
   twilioWs.emit('close');
 }
 
