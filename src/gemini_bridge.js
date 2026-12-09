@@ -792,6 +792,11 @@ export function createGeminiSession({
   // Ended AI lines whose audio is still queued, in order: { text, segs, time }. Caller rows never wait.
   let pendingAi = [];
   let heardTimer = null;
+  // AI line number: every AI transcript event (partials, final, empty final) carries `line`, so the app
+  // keeps one live row per line even when two lines are speaking at once. New number per new line.
+  let aiLineSeq = 0;
+  let currentAiLine = null;
+  const openAiLine = () => (currentAiLine ??= ++aiLineSeq);
 
   const stats = (callRecord.stats = callRecord.stats || {
     mediaFramesIn: 0,
@@ -900,7 +905,7 @@ export function createGeminiSession({
           live.noteUnheardTurn();
         }
       } else if (currentSpeaker === 'ai') {
-        pendingAi.push({ text, segs: currentAiSegs, time: currentAiTime || now });
+        pendingAi.push({ text, segs: currentAiSegs, time: currentAiTime || now, line: openAiLine() });
         drainHeard();
       } else {
         writeRow({ time: now, speaker: currentSpeaker, ...(currentOtherSpeakerName ? { speakerName: currentOtherSpeakerName } : {}), text });
@@ -910,6 +915,7 @@ export function createGeminiSession({
     currentText = '';
     currentTurnMuted = false;
     currentTurnFloorMuted = false;
+    currentAiLine = null;
     // A caller row is no AI line boundary: audio that came before the AI's first words stays with its line.
     if (flushed !== 'them') currentAiSegs = [];
     currentAiTime = null;
@@ -917,14 +923,14 @@ export function createGeminiSession({
   };
 
   // The record row and its final event. AI rows go in by start time: a caller row may already be in.
-  const writeRow = (entry, { talkedOver = false } = {}) => {
+  const writeRow = (entry, { talkedOver = false, line = null } = {}) => {
     const rows = callRecord.transcript;
     let i = rows.length;
     while (i > 0 && rows[i - 1].time > entry.time) i--;
     rows.splice(i, 0, entry);
     // startedAt (AI): when the line's audio began. The final comes when it was heard, so the app keeps
     // the row at its start, before caller rows that came during playback.
-    emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false, ...(entry.cutOff ? { cutOff: true } : {}), ...(entry.speaker === 'ai' ? { startedAt: entry.time } : {}) });
+    emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false, ...(entry.cutOff ? { cutOff: true } : {}), ...(entry.speaker === 'ai' ? { startedAt: entry.time, ...(line != null ? { line } : {}) } : {}) });
     // Liveness owns hidden notes: it decides when a phase ask may go out (2026-12-03 20:31 call).
     live.onTranscriptTurn(entry.speaker, entry.text);
     const label = entry.speaker === 'ai' ? 'AI' : entry.speakerName ? `THEM (${entry.speakerName})` : 'THEM';
@@ -944,8 +950,8 @@ export function createGeminiSession({
     if (heardTimer) clearTimeout(heardTimer);
     heardTimer = null;
     while (pendingAi.length && lineEnd(pendingAi[0]) <= now()) {
-      const { text, time, talkedOver } = pendingAi.shift();
-      writeRow({ time, speaker: 'ai', text }, { talkedOver });
+      const { text, time, talkedOver, line } = pendingAi.shift();
+      writeRow({ time, speaker: 'ai', text }, { talkedOver, line });
     }
     if (pendingAi.length) heardTimer = armTimer(drainHeard, Math.max(1, Math.ceil(lineEnd(pendingAi[0]) - now())));
   }
@@ -977,22 +983,23 @@ export function createGeminiSession({
     const lines = pendingAi.splice(0);
     if (currentSpeaker === 'ai' && !currentTurnMuted && currentText.trim()) {
       // Later words of this turn start a new line from the new playhead.
-      lines.push({ text: currentText.trim(), segs: currentAiSegs, time: currentAiTime || time });
+      lines.push({ text: currentText.trim(), segs: currentAiSegs, time: currentAiTime || time, line: openAiLine() });
       currentText = '';
       currentAiSegs = [];
       currentAiTime = null;
+      currentAiLine = null;
     }
     for (const line of lines) {
       const { kept, dropped, playedMs } = splitPlayed(line.text, line.segs, at);
       const keptText = kept.trim();
       if (!keptText) {
         callRecord.events.push({ time, type: 'ai_turn_unplayed', chars: dropped.trim().length });
-        emitEvent({ type: 'transcript', speaker: 'ai', text: '', partial: false });
+        emitEvent({ type: 'transcript', speaker: 'ai', text: '', partial: false, line: line.line });
         notifyUpdate();
         continue;
       }
       if (dropped) callRecord.events.push({ time, type: 'ai_turn_cut', playedMs: Math.round(playedMs), droppedMs, keptChars: keptText.length, droppedChars: dropped.length });
-      writeRow({ time: line.time, speaker: 'ai', text: keptText, ...(dropped ? { cutOff: true } : {}) });
+      writeRow({ time: line.time, speaker: 'ai', text: keptText, ...(dropped ? { cutOff: true } : {}) }, { line: line.line });
     }
     drainHeard();
   };
@@ -1058,7 +1065,7 @@ export function createGeminiSession({
     // A muted AI turn (starts with [..], (..), {..} or <..>) is never heard and never finalized:
     // showing its partial text would flash "<no speech>" on screen and then remove it.
     if (speaker === 'ai' && (currentTurnMuted || !currentText.trim())) return;
-    emitEvent({ type: 'transcript', speaker, text: delta, partial: true });
+    emitEvent({ type: 'transcript', speaker, text: delta, partial: true, ...(speaker === 'ai' ? { line: openAiLine() } : {}) });
   };
 
   const wsUrl = `${GEMINI_LIVE_WS_URL}?key=${encodeURIComponent(apiKey)}`;
