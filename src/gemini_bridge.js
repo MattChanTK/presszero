@@ -920,7 +920,9 @@ export function createGeminiSession({
     let i = rows.length;
     while (i > 0 && rows[i - 1].time > entry.time) i--;
     rows.splice(i, 0, entry);
-    emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false, ...(entry.cutOff ? { cutOff: true } : {}) });
+    // startedAt (AI): when the line's audio began. The final comes when it was heard, so the app keeps
+    // the row at its start, before caller rows that came during playback.
+    emitEvent({ type: 'transcript', speaker: entry.speaker, text: entry.text, partial: false, ...(entry.cutOff ? { cutOff: true } : {}), ...(entry.speaker === 'ai' ? { startedAt: entry.time } : {}) });
     // Liveness owns hidden notes: it decides when a phase ask may go out (2026-12-03 20:31 call).
     live.onTranscriptTurn(entry.speaker, entry.text);
     const label = entry.speaker === 'ai' ? 'AI' : entry.speakerName ? `THEM (${entry.speakerName})` : 'THEM';

@@ -2693,7 +2693,8 @@ for (const direction of ['<no speech>', '{pause}']) {
   st.t = 1100;
   await sleep(220);
   assert.deepEqual(aiRows().map((r) => [r.text, r.cutOff]), [['Hello there.', undefined]]);
-  assert.deepEqual(finals().at(-1), { type: 'transcript', speaker: 'ai', text: 'Hello there.', partial: false });
+  assert.equal(typeof finals().at(-1).startedAt, 'string', 'AI final carries its start time');
+  assert.deepEqual({ ...finals().at(-1), startedAt: undefined }, { type: 'transcript', speaker: 'ai', text: 'Hello there.', partial: false, startedAt: undefined });
   st.t = 2000;
   ws.receive({ serverContent: { interrupted: true } });
   assert.equal(aiRows().length, 1, 'a clear after the line played changes nothing');
@@ -2709,7 +2710,7 @@ for (const direction of ['<no speech>', '{pause}']) {
   ws.receive({ serverContent: { interrupted: true } });
   assert.equal(aiRows().at(-1).text, 'The card');
   assert.equal(aiRows().at(-1).cutOff, true);
-  assert.deepEqual(finals().at(-1), { type: 'transcript', speaker: 'ai', text: 'The card', partial: false, cutOff: true });
+  assert.deepEqual({ ...finals().at(-1), startedAt: undefined }, { type: 'transcript', speaker: 'ai', text: 'The card', partial: false, cutOff: true, startedAt: undefined });
   assert.deepEqual(
     { ...cuts().at(-1), time: undefined },
     { time: undefined, type: 'ai_turn_cut', playedMs: 50, droppedMs: 150, keptChars: 8, droppedChars: 23 }
