@@ -2704,7 +2704,7 @@ for (const direction of ['<no speech>', '{pause}']) {
   assert.deepEqual(finals().at(-1), { type: 'transcript', speaker: 'ai', text: 'The card', partial: false, cutOff: true });
   assert.deepEqual(
     { ...cuts().at(-1), time: undefined },
-    { time: undefined, type: 'ai_turn_cut', playedMs: 50, droppedMs: 150, keptChars: 8, droppedChars: 22 }
+    { time: undefined, type: 'ai_turn_cut', playedMs: 50, droppedMs: 150, keptChars: 8, droppedChars: 23 }
   );
   assert.doesNotMatch(JSON.stringify(callRecord.events), /Matthew|card/, 'events carry lengths, never words');
 
@@ -2726,9 +2726,9 @@ for (const direction of ['<no speech>', '{pause}']) {
   st.t = 6020;
   ws.receive({ toolCall: { functionCalls: [{ id: 'd1', name: 'send_dtmf', args: { digits: '1' } }] } });
   ws.receive({ serverContent: { turnComplete: true } });
-  assert.equal(aiRows().at(-1).text, 'Pressing one');
+  assert.equal(aiRows().at(-1).text, 'Pressing');
   assert.equal(aiRows().at(-1).cutOff, true);
-  assert.equal(cuts().at(-1).keptChars, 12);
+  assert.equal(cuts().at(-1).keptChars, 8);
 
   // Row already final, audio still queued, then a clear: patch the row in place, emit transcript_cut.
   st.t = 8000;
@@ -2745,6 +2745,16 @@ for (const direction of ['<no speech>', '{pause}']) {
   assert.equal(row.cutOff, true);
   assert.deepEqual(events.filter((e) => e.type === 'transcript_cut').at(-1), { type: 'transcript_cut', text: 'Your balance', rowTime: row.time });
   assert.equal(cuts().at(-1).droppedMs, 150);
+
+  // Burst: Gemini sends audio far ahead of real time and the words after it. The played half of the
+  // audio keeps about half the words (rounded out to the word being spoken), not none.
+  st.t = 10000;
+  audio(); audio(); audio(); audio(); // 10000-10400, all sent at once
+  say('One two three four five six seven eight.');
+  st.t = 10200;
+  ws.receive({ serverContent: { interrupted: true } });
+  assert.equal(aiRows().at(-1).text, 'One two three four five');
+  assert.equal(aiRows().at(-1).cutOff, true);
   twilioWs.emit('close');
 }
 
