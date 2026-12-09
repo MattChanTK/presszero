@@ -2,12 +2,11 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
-## 2026-12-09 AI transcript keeps only words that played (cut off)
+## 2026-12-09 AI transcript keeps only words that played (heard / cut off)
 - Bug: AI rows were the text Gemini generated, not what the line heard. Real case: full "The card is under Matthew Chan..." in the record, then `interrupted` cleared Twilio's queue; the line only heard "The card...".
-- `gemini_bridge.js`: playhead in `emitAudio` (mu-law 8 bytes/ms); each AI audio chunk's span on the line is kept per turn. Any `sendTwilioClear` keeps the played share of the turn's text (played audio / sent audio), rounded out to the word being spoken; Gemini sends audio ahead of real time, so per-word timing would drop words that played. Row `cutOff: true`, final transcript event `cutOff: true`, `ai_turn_cut` (lengths only). Nothing played: no row, `ai_turn_unplayed`, `transcript_cut` `{ text:'', rowTime:null }`. Row already final with audio still queued: patched in place, `transcript_cut` `{ text, rowTime }`.
-- Decision: trim the last flushed AI row too (clear after turnComplete is common: barge-in on a finished turn still queued). Liveness keeps the full text it already saw. Muted, stage-direction and stock-mode paths otherwise unchanged.
-- Playhead is a send-side estimate (no Twilio jitter); marks would be exact but cost a round trip per chunk.
-- Tests: `test_gemini_bridge.js` (played turn unchanged; interrupt mid-turn trims; clear before audio: no row; `send_dtmf` clear; final row patched).
+- `gemini_bridge.js`: each AI line is speaking (no row) -> heard (audio played: row written) or cut (clear first: played part only, `cutOff: true`; nothing played: no row, empty final). Rows are never edited after they are written (no patch event). Ended lines wait in `pendingAi`; caller rows do not wait; AI row `time` = audio start. Playhead in `emitAudio` (mu-law 8 bytes/ms); kept share = played audio / sent audio, rounded out to the word being spoken. Events `ai_turn_cut`, `ai_turn_unplayed` (lengths only).
+- Decision: heard = playhead timer, not Twilio marks: one clock with the cut math, works on every transport (local room). Send-side estimate, no jitter. Farewell fallback, liveness and logs run when the row is written; farewell hangup then marks an empty queue. A cut goodbye does not hang up (old flow: `interrupted` cancelled it).
+- Tests: `test_gemini_bridge.js` (row only after audio end; cut mid-line; never-started line: no row, empty final; two cuts; caller row not blocked; `send_dtmf`; goodbye hangup), `test_bridge_events.js` waits for heard.
 
 ## 2026-12-08 Stock mode: A/B test switch, Gemini drives (E0)
 - Why: the bug hunt asks whether the engine's own turn control causes the talk-over, early key presses and silences: local VAD `activityStart`/`activityEnd` (400 ms end silence, 4 s transcript watchdog, 6 s cap) and hidden notes (greet kick, first-turn backstop, liveness probes, check-ins, phase ask, unheard notes, reply-now, sorry-go-ahead). Stock mode lets the same app compare "we control Gemini" (default) with "Gemini drives".
