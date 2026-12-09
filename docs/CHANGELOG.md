@@ -2,6 +2,11 @@
 
 Newest first. Each entry: date, what was built, decisions, lessons, commit hashes. Older entries: `docs/changelog/`.
 
+## 2026-12-09 App wording for built-in tools (`toolWording`)
+- Why: an app with its own prompt could not word the built-in tools. Its `end_call` text never reached the model, which saw the engine's "Hang up after a clear goodbye, they say they are done, or the goal is truly complete" and hung up while still asking "Is there anything else" (app bug hunt run). The app's `set_speaker_name` `is_person` parameter never reached it either.
+- `gemini_bridge.js`: option `toolWording` replaces a built-in tool's description, and its parameters if given (`withToolWording`). Checked at startup: built-in names only, non-empty description, parameters keep what the built-in reads. The engine still runs the tool.
+- Tests: `test_bridge_events.js` (wording replaces the declaration once, others keep engine text; unknown name, dropped `digits`, blank description throw).
+
 ## 2026-12-09 AI line numbers on transcript events
 - Why: with heard/cut, AI finals come late, so a second AI line (or a caller partial) can start while line 1 is still playing. The app kept one live AI row and mixed them up (Staff probe on presszero-app).
 - `gemini_bridge.js`: every AI transcript event (partials, heard/cut final, empty final) carries `line` (int per session, +1 per new AI line). A cut open line that goes on after `send_dtmf` gets a new number. Event field only; record rows unchanged.
