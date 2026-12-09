@@ -356,6 +356,47 @@ export const ENGINE_PHONE_RULES = Object.freeze({
 
 const ENGINE_RULES_HEADING = '## Engine Rules';
 
+/** What each built-in tool's handler reads: an app's wording must keep these parameters. */
+const BUILTIN_TOOL_REQUIRED_PARAMS = Object.freeze({
+  send_dtmf: ['digits'],
+  set_speaker_name: ['name'],
+  ack: [],
+  set_phase: ['phase'],
+  end_call: [],
+});
+
+function assertToolWording(toolWording) {
+  if (toolWording == null) return;
+  if (typeof toolWording !== 'object' || Array.isArray(toolWording)) throw new TypeError('toolWording must be an object');
+  for (const [name, wording] of Object.entries(toolWording)) {
+    if (!BUILTIN_TOOL_NAMES.includes(name)) throw new Error(`toolWording names no built-in tool: ${name}`);
+    if (!wording || typeof wording !== 'object') throw new TypeError(`toolWording.${name} must be an object`);
+    if (wording.description !== undefined && (typeof wording.description !== 'string' || !wording.description.trim())) {
+      throw new TypeError(`toolWording.${name}.description must be a non-empty string`);
+    }
+    if (wording.parameters !== undefined) {
+      const properties = wording.parameters?.properties || {};
+      for (const param of BUILTIN_TOOL_REQUIRED_PARAMS[name]) {
+        if (!properties[param]) throw new Error(`toolWording.${name}.parameters must keep "${param}"`);
+      }
+    }
+  }
+}
+
+/** Built-in declarations with an app's wording laid over them (name never changes). */
+function withToolWording(toolWording, declarations) {
+  if (!toolWording) return declarations;
+  return declarations.map((declaration) => {
+    const wording = toolWording[declaration.name];
+    if (!wording) return declaration;
+    return {
+      ...declaration,
+      ...(wording.description !== undefined ? { description: wording.description } : {}),
+      ...(wording.parameters !== undefined ? { parameters: wording.parameters } : {}),
+    };
+  });
+}
+
 /**
  * An app prompt with the full ENGINE_PHONE_RULES block appended: the engine owns the end of
  * the prompt. Always the whole block, never a substring check, so a reworded rule can't sit
@@ -471,6 +512,11 @@ export function buildThinkingConfig(model, thinkingBudget, thinkingLevel = '') {
  *   setup_complete, error, counters. Errors are scrubbed of keys and credential URLs.
  * @param {object[]} [opts.extraTools] Function declarations appended to the built-in tools
  *   (`transfer_to_user`, `request_user_input`, …). Handle them with `onToolCall`.
+ * @param {Record<string, {description?: string, parameters?: object}>} [opts.toolWording]
+ *   An app's own wording for built-in tools (`send_dtmf`, `set_speaker_name`, `ack`,
+ *   `set_phase`, `end_call`): it replaces the description, and the parameters if given. The
+ *   engine still runs the tool. New parameters must keep every parameter the built-in requires;
+ *   extra ones reach `onToolCall`. Unknown names throw.
  * @param {(call: {id: string, name: string, args: object}) => ({defer?: boolean, response?: object, scheduling?: string} | undefined)} [opts.onToolCall]
  *   Return `defer` to answer later with `replyTool`. Return `response` to answer now.
  *   Omit or return undefined and the built-in tool runs. A response must not contain a
@@ -552,6 +598,7 @@ export function createGeminiSession({
   phaseAskExchanges = 2,
   logTranscripts = true,
   extraTools = [],
+  toolWording = {},
   onToolCall,
   stockMode: stockModeOpt,
   stockVad: stockVadOpt,
@@ -582,6 +629,7 @@ export function createGeminiSession({
     }
     toolNames.add(tool.name);
   }
+  assertToolWording(toolWording);
   callRecord.events = callRecord.events || [];
   callRecord.errors = callRecord.errors || [];
   callRecord.transcript = callRecord.transcript || [];
@@ -2313,6 +2361,7 @@ export function createGeminiSession({
           tools: [
             {
               functionDeclarations: [
+                ...withToolWording(toolWording, [
                 {
                   name: 'send_dtmf',
                   description:
@@ -2385,6 +2434,7 @@ export function createGeminiSession({
                     required: ['reason', 'summary'],
                   },
                 },
+                ]),
                 ...extraToolDeclarations,
               ],
             },

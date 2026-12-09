@@ -158,6 +158,7 @@ const session = createGeminiBridge({
   voice: 'Charon',
   bargeIn: false,
   extraTools: [/* transfer_to_user, request_user_input */],
+  toolWording: { end_call: { description: '/* your own wording */' } },
   onToolCall(call) {
     if (call.name === 'transfer_to_user' || call.name === 'request_user_input') return { defer: true };
   },

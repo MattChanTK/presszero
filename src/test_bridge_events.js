@@ -395,6 +395,60 @@ assert.throws(
   /collides with a built-in/
 );
 
+// toolWording: an app's own wording for a built-in tool replaces the engine's; names stay, the engine still runs it.
+{
+  let ws = null;
+  const session = createGeminiSession({
+    callRecord: record(),
+    apiKey: 'test-key',
+    model: DEFAULT_GEMINI_LIVE_MODEL,
+    voice: 'Charon',
+    toolWording: {
+      end_call: { description: 'App wording for end_call.' },
+      set_speaker_name: {
+        description: 'App wording for set_speaker_name.',
+        parameters: { type: 'OBJECT', properties: { name: { type: 'STRING' }, is_person: { type: 'BOOLEAN' } }, required: ['name', 'is_person'] },
+      },
+    },
+    createWebSocket: () => {
+      ws = new MockWS();
+      return ws;
+    },
+  });
+  session.start?.({ streamSid: 'local' });
+  ws.open();
+  const declarations = ws.sent[0].setup.tools[0].functionDeclarations;
+  const byName = Object.fromEntries(declarations.map((tool) => [tool.name, tool]));
+  assert.equal(byName.end_call.description, 'App wording for end_call.');
+  assert.deepEqual(byName.end_call.parameters.required, ['reason', 'summary'], 'parameters kept when not given');
+  assert.equal(byName.set_speaker_name.description, 'App wording for set_speaker_name.');
+  assert.ok(byName.set_speaker_name.parameters.properties.is_person);
+  assert.match(byName.send_dtmf.description, /keypad/, 'tools without wording keep the engine text');
+  assert.equal(declarations.filter((tool) => tool.name === 'end_call').length, 1);
+  session.close?.();
+}
+
+for (const [toolWording, error] of [
+  [{ hang_up: { description: 'x' } }, /names no built-in tool: hang_up/],
+  [{ send_dtmf: { parameters: { type: 'OBJECT', properties: {} } } }, /must keep "digits"/],
+  [{ end_call: { description: '  ' } }, /non-empty string/],
+]) {
+  assert.throws(
+    () =>
+      createGeminiSession({
+        callRecord: record(),
+        apiKey: 'test-key',
+        model: DEFAULT_GEMINI_LIVE_MODEL,
+        voice: 'Charon',
+        toolWording,
+        createWebSocket: () => {
+          throw new Error('socket should not open');
+        },
+      }),
+    error
+  );
+}
+
 // A bare interrupt only clears playback. It does not open an empty activity or apologize.
 {
   const twilioWs = new MockWS();
